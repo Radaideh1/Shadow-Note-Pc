@@ -1,0 +1,944 @@
+#include "mainwindow.h"
+#include "dialogs.h"
+#include "panes.h"
+#include "theme.h"
+#include <QApplication>
+#include <QCloseEvent>
+#include <QColorDialog>
+#include <QComboBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QLabel>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPageLayout>
+#include <QPainter>
+#include <QPrintDialog>
+#include <QPrinter>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QShortcut>
+#include <QSplitter>
+#include <QStackedWidget>
+#include <QTabBar>
+#include <QTextList>
+#include <QToolButton>
+#include <QVBoxLayout>
+#include <QWidgetAction>
+
+namespace sn {
+
+void printPage(Library *lib, const PageView &view, QPrinter &printer);
+
+MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(server) {
+    setWindowTitle("Shadow Note");
+    setWindowIcon(QIcon(":/icons/AppIcon.png"));
+    resize(1360, 860);
+    loadToolState(m_tools);
+    PdfStore::get().setFolder(lib->dir() + "/files");
+
+    auto *central = new QWidget(this);
+    auto *v = new QVBoxLayout(central);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(0);
+    setCentralWidget(central);
+    buildTopBar();
+    buildRibbon();
+    v->addWidget(m_topBar);
+    v->addWidget(m_ribbon);
+
+    m_split = new QSplitter(Qt::Horizontal, central);
+    m_split->setHandleWidth(1);
+    m_split->setChildrenCollapsible(false);
+    m_panes = new Panes(lib, m_split);
+    m_views = new QSplitter(Qt::Horizontal, m_split);
+    m_views->setHandleWidth(5);
+    m_views->setChildrenCollapsible(false);
+    m_main = makeView();
+    m_views->addWidget(m_main);
+    m_split->addWidget(m_panes);
+    m_split->addWidget(m_views);
+    m_split->setStretchFactor(1, 1);
+    m_split->setSizes({560, 800});
+    v->addWidget(m_split, 1);
+    m_active = m_main;
+
+    m_toast = new QLabel(central);
+    m_toast->setObjectName("toast");
+    m_toast->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_toast->hide();
+    m_toastTimer.setSingleShot(true);
+    m_toastTimer.setInterval(2600);
+    connect(&m_toastTimer, &QTimer::timeout, m_toast, &QWidget::hide);
+
+    connect(m_panes, &Panes::openPage, this, [this](const QString &id) { openPage(id); });
+    connect(m_panes, &Panes::openAside, this, &MainWindow::openAside);
+    connect(m_panes, &Panes::addPdf, this, &MainWindow::addPdfPage);
+    connect(m_panes, &Panes::toast, this, &MainWindow::toast);
+
+    // one refresh for many changes in a row
+    auto *tree = new QTimer(this);
+    tree->setSingleShot(true);
+    tree->setInterval(60);
+    connect(lib, &Library::treeChanged, tree, qOverload<>(&QTimer::start));
+    connect(tree, &QTimer::timeout, this, [this] {
+        m_panes->refresh();
+        for (PageView *p : {m_main, m_side})
+            if (p && !p->pageId().isEmpty() && !m_lib->isAlive(p->pageId())) {
+                if (p == m_side) closeAside();
+                else p->close();
+            }
+        const QString b = m_panes->book();
+        m_bookLabel->setText(b.isEmpty() ? "Shadow Note" : m_lib->item(b).value("title").toString());
+    });
+    // what arrives from other devices
+    connect(lib, &Library::remoteChanged, this, [this](Kind k, const QString &id) {
+        if (k != Kind::Doc) return;
+        for (PageView *p : {m_main, m_side})
+            if (p && p->pageId() == id) {
+                const int h = p->horizontalScrollBar()->value(), y = p->verticalScrollBar()->value();
+                p->reload();
+                p->horizontalScrollBar()->setValue(h);
+                p->verticalScrollBar()->setValue(y);
+            }
+    });
+    connect(lib, &Library::fileArrived, this, [this](const QString &) {
+        for (PageView *p : {m_main, m_side})
+            if (p) p->viewport()->update();
+    });
+    connect(server, &SyncServer::aboutToReceive, this, [this] {
+        for (PageView *p : {m_main, m_side})
+            if (p) p->save();
+    });
+    connect(server, &SyncServer::devicesChanged, this, &MainWindow::updateCloud);
+    connect(&Theme::get(), &Theme::changed, this, &MainWindow::restyle);
+    connect(&Theme::get(), &Theme::pensChanged, this, [this] { rebuildPenButtons(); syncButtons(); });
+    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
+        for (PageView *p : {m_main, m_side})
+            if (p) p->save();
+        saveToolState(m_tools);
+    });
+
+    buildShortcuts();
+    buildTray();
+    restyle();
+    updateCloud();
+    m_panes->refresh();
+
+    // the last page you had open
+    QString last = Theme::get().prefs().value("last/page").toString();
+    if (lib->isAlive(last)) openPage(last);
+    else {
+        for (const QString &id : lib->ids(Kind::Item))
+            if (lib->item(id).value("type").toString() == "page" && lib->isAlive(id)) { openPage(id); break; }
+    }
+    const QByteArray geo = Theme::get().prefs().value("window/geometry").toByteArray();
+    if (!geo.isEmpty()) restoreGeometry(geo);
+}
+
+PageView *MainWindow::makeView() {
+    auto *p = new PageView(m_lib, &m_tools);
+    connect(p, &PageView::toast, this, &MainWindow::toast);
+    connect(p, &PageView::activated, this, [this](PageView *v) {
+        if (m_active == v) return;
+        m_active = v;
+        if (m_side) {
+            const QString line = "border-top: 2px solid " + Theme::get().accent().name() + ";";
+            m_main->setStyleSheet(v == m_main ? "PageView{" + line + "}" : QString());
+            m_side->setStyleSheet(v == m_side ? "PageView{" + line + "}" : QString());
+        }
+        syncButtons();
+    });
+    connect(p, &PageView::stateChanged, this, [this, p] { if (p == view()) syncButtons(); });
+    connect(p, &PageView::toolPicked, this, [this] {
+        saveToolState(m_tools);
+        syncButtons();
+    });
+    connect(p, &PageView::linkActivated, this, [this, p](const QString &page, const QString &block) {
+        if (page.startsWith("pdf:")) { importPdf(page.mid(4)); return; }
+        const QJsonObject it = m_lib->item(page);
+        if (it.isEmpty() || !m_lib->isAlive(page)) {
+            toast("That page is not here — it was deleted, or it has not synced yet");
+            return;
+        }
+        if (p == m_side) openAside(page);
+        else openPage(page, block);
+    });
+    connect(p, &PageView::saved, this, [this, p](const QString &id) {
+        PageView *other = p == m_main ? m_side : m_main;
+        if (other && other->pageId() == id) other->reload();
+    });
+    return p;
+}
+
+void MainWindow::openPage(const QString &id, const QString &block) {
+    m_main->open(id);
+    m_active = m_main;
+    m_panes->reveal(id);
+    const QString b = m_panes->book();
+    m_bookLabel->setText(b.isEmpty() ? "Shadow Note" : m_lib->item(b).value("title").toString());
+    if (!block.isEmpty()) m_main->scrollToBlock(block);
+    syncButtons();
+}
+
+void MainWindow::openAside(const QString &id) {
+    if (!m_side) {
+        m_sideBox = new QWidget;
+        auto *l = new QVBoxLayout(m_sideBox);
+        l->setContentsMargins(0, 0, 0, 0);
+        l->setSpacing(0);
+        auto *bar = new QHBoxLayout;
+        bar->setContentsMargins(8, 2, 6, 2);
+        auto *name = new QToolButton;
+        name->setObjectName("sideName");
+        name->setFocusPolicy(Qt::NoFocus);
+        bar->addWidget(name);
+        bar->addStretch();
+        auto button = [&](const QString &icon, const QString &tip, std::function<void()> fn) {
+            auto *b = new QToolButton;
+            b->setIcon(Theme::get().icon(icon));
+            b->setToolTip(tip);
+            b->setFocusPolicy(Qt::NoFocus);
+            connect(b, &QToolButton::clicked, this, fn);
+            bar->addWidget(b);
+        };
+        button("swap", "Swap sides", [this] {
+            if (!m_side) return;
+            const QString a = m_main->pageId(), b = m_side->pageId();
+            m_side->close();
+            openPage(b);
+            openAside(a);
+        });
+        button("close", "Close split view", [this] { closeAside(); });
+        l->addLayout(bar);
+        m_side = makeView();
+        m_side->setMinimumWidth(280);
+        l->addWidget(m_side, 1);
+        m_views->addWidget(m_sideBox);
+        const int w = m_views->width() / 2;
+        m_views->setSizes({w, w});
+        m_main->setMinimumWidth(280);
+        // the name is a menu to pick another page of this section
+        connect(name, &QToolButton::clicked, this, [this, name] {
+            QMenu m(this);
+            const QString section = m_lib->ancestor(m_side->pageId(), "section").value("id").toString();
+            for (const QJsonObject &p : m_lib->children(section, {"page"})) {
+                const QString pid = p.value("id").toString(), t = p.value("title").toString();
+                m.addAction(t.isEmpty() ? "Untitled page" : t, this, [this, pid] { openAside(pid); });
+            }
+            m.exec(name->mapToGlobal(QPoint(0, name->height())));
+        });
+    }
+    m_side->open(id);
+    const QString t = m_lib->item(id).value("title").toString();
+    if (auto *name = m_sideBox->findChild<QToolButton *>("sideName")) name->setText((t.isEmpty() ? "Untitled page" : t) + " ▾");
+}
+
+void MainWindow::closeAside() {
+    if (!m_side) return;
+    m_side->save();
+    m_active = m_main;
+    m_main->setStyleSheet({});
+    m_sideBox->hide();
+    m_sideBox->deleteLater();
+    m_sideBox = nullptr;
+    m_side = nullptr;
+    syncButtons();
+}
+
+// ---------------------------------------------------------------- top bar and ribbon
+
+void MainWindow::buildTopBar() {
+    m_topBar = new QWidget;
+    m_topBar->setObjectName("topBar");
+    m_topBar->setAttribute(Qt::WA_StyledBackground);
+    auto *l = new QHBoxLayout(m_topBar);
+    l->setContentsMargins(10, 0, 8, 0);
+    m_bookLabel = new QLabel("Shadow Note");
+    m_bookLabel->setStyleSheet("font-weight:600;font-size:14px;");
+    m_bookLabel->setMinimumWidth(180);
+    l->addWidget(m_bookLabel);
+    l->addStretch();
+    m_tabs = new QTabBar;
+    for (const char *t : {"Home", "Insert", "Draw", "View"}) m_tabs->addTab(t);
+    m_tabs->setDrawBase(false);
+    m_tabs->setFocusPolicy(Qt::NoFocus);
+    l->addWidget(m_tabs);
+    l->addStretch();
+    auto top = [&](const QString &key, const QString &icon, const QString &tip, std::function<void()> fn) {
+        auto *b = new QToolButton;
+        b->setToolTip(tip);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setIconSize(QSize(20, 20));
+        connect(b, &QToolButton::clicked, this, fn);
+        l->addWidget(b);
+        m_buttons.insert(key, b);
+        m_icons << qMakePair(b, icon);
+    };
+    top("search", "search", "Search (Ctrl+F)", [this] {
+        view()->save();
+        SearchDialog d(m_lib, this);
+        connect(&d, &SearchDialog::open, this, &MainWindow::openPage);
+        d.exec();
+    });
+    top("cloud", "cloud", "Sync server", [this] {
+        SettingsDialog d(m_lib, m_server, &m_tools, this);
+        d.findChild<QTabWidget *>()->setCurrentIndex(1);
+        d.exec();
+    });
+    top("bin", "trash", "Recycle bin", [this] { RecycleDialog(m_lib, this).exec(); });
+    top("settings", "settings", "Settings", [this] {
+        SettingsDialog d(m_lib, m_server, &m_tools, this);
+        connect(&d, &SettingsDialog::toolsChanged, this, [this] {
+            for (PageView *p : {m_main, m_side})
+                if (p) p->restyle();
+            syncButtons();
+        });
+        d.exec();
+    });
+    top("panes", "panes", "Show or hide the columns", [this] { m_panes->setMode(m_panes->mode() + 1); });
+}
+
+static QFrame *separator() {
+    auto *f = new QFrame;
+    f->setFixedSize(1, 24);
+    f->setStyleSheet("background: rgba(128,128,128,90);");
+    return f;
+}
+
+void MainWindow::buildRibbon() {
+    m_ribbon = new QWidget;
+    m_ribbon->setObjectName("ribbon");
+    m_ribbon->setAttribute(Qt::WA_StyledBackground);
+    m_ribbon->setFixedHeight(48);
+    auto *outer = new QHBoxLayout(m_ribbon);
+    outer->setContentsMargins(8, 0, 8, 0);
+    outer->setSpacing(2);
+    m_stack = new QStackedWidget;
+
+    QHBoxLayout *row = nullptr;
+    auto button = [&](const QString &key, const QString &icon, const QString &text, const QString &tip,
+                      std::function<void()> fn, bool checkable = false) {
+        auto *b = new QToolButton;
+        b->setToolTip(tip);
+        b->setText(text);
+        b->setCheckable(checkable);
+        b->setFocusPolicy(Qt::NoFocus); // the text keeps its cursor
+        b->setIconSize(QSize(20, 20));
+        b->setToolButtonStyle(icon.isEmpty() ? Qt::ToolButtonTextOnly
+                              : text.isEmpty() ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+        connect(b, &QToolButton::clicked, this, fn);
+        row->addWidget(b);
+        if (!key.isEmpty()) m_buttons.insert(key, b);
+        if (!icon.isEmpty()) m_icons << qMakePair(b, icon);
+        return b;
+    };
+
+    // undo and redo stay at the left of every tab
+    row = outer;
+    button("undo", "undo", {}, "Undo (Ctrl+Z)", [this] { view()->undo(); });
+    button("redo", "redo", {}, "Redo (Ctrl+Y)", [this] { view()->redo(); });
+    outer->addWidget(separator());
+    outer->addWidget(m_stack, 1);
+
+    auto page = [&] {
+        auto *area = new QScrollArea;
+        area->setWidgetResizable(true);
+        area->setFrameShape(QFrame::NoFrame);
+        area->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        auto *w = new QWidget;
+        row = new QHBoxLayout(w);
+        row->setContentsMargins(4, 0, 4, 0);
+        row->setSpacing(2);
+        row->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+        area->setWidget(w);
+        m_stack->addWidget(area);
+    };
+    auto combo = [&](int width) {
+        auto *c = new QComboBox;
+        c->setFocusPolicy(Qt::NoFocus);
+        c->setFixedWidth(width);
+        row->addWidget(c);
+        return c;
+    };
+    auto format = [this](const QString &what, const QVariant &v = {}) { view()->formatText(what, v); };
+    auto colorMenu = [this, format](const QString &what, const QStringList &colors, QToolButton *at) {
+        QMenu m(this);
+        m.addAction(Theme::dot({}), what == "color" ? "Page ink" : "No highlight", this, [format, what] { format(what, QString()); });
+        for (const QString &c : colors) m.addAction(Theme::dot(QColor(c)), c, this, [format, what, c] { format(what, c); });
+        m.exec(at->mapToGlobal(QPoint(0, at->height())));
+    };
+
+    // ---- Home
+    page();
+    m_font = combo(170);
+    for (const auto &f : QList<QPair<QString, QString>>{{"Plex Sans Arabic", "IBM Plex Sans Arabic"}, {"Naskh (Arabic)", "Noto Naskh Arabic"},
+                                                        {"Calibri", "Calibri"}, {"Segoe UI", "Segoe UI"}, {"Arial", "Arial"},
+                                                        {"Times New Roman", "Times New Roman"}, {"Mono", "Consolas"}})
+        m_font->addItem(f.first, f.second);
+    connect(m_font, &QComboBox::activated, this, [this, format] { format("font", m_font->currentData()); });
+    m_size = combo(64);
+    for (int s : {10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48}) m_size->addItem(QString::number(s), s);
+    m_size->setCurrentText(QString::number(m_tools.textSize));
+    connect(m_size, &QComboBox::activated, this, [this, format] { format("size", m_size->currentData()); });
+    row->addWidget(separator());
+    button("bold", "bold", {}, "Bold (Ctrl+B)", [format] { format("bold"); }, true);
+    button("italic", "italic", {}, "Italic (Ctrl+I)", [format] { format("italic"); }, true);
+    button("underline", "underline", {}, "Underline (Ctrl+U)", [format] { format("underline"); }, true);
+    button("strike", "strike", {}, "Strikethrough", [format] { format("strike"); }, true);
+    auto *fc = button("fcolor", "color", {}, "Font colour", [] {});
+    connect(fc, &QToolButton::clicked, this, [colorMenu, fc] {
+        colorMenu("color", {"#e5534b", "#f0883e", "#e3b341", "#3fbf7f", "#4f8ff7", "#986ee2", "#ec6cb9", "#8b949e", "#ffffff", "#1d1d1f"}, fc);
+    });
+    auto *hc = button("hcolor", "marker", {}, "Highlight", [] {});
+    connect(hc, &QToolButton::clicked, this, [colorMenu, hc] {
+        colorMenu("highlight", {"#fff3a3", "#c6f6c9", "#c4e3ff", "#ffd1e8", "#ffd8b0", "#e2d4ff"}, hc);
+    });
+    row->addWidget(separator());
+    button({}, "bullets", {}, "Bullets", [format] { format("bullets"); });
+    button({}, "numbers", {}, "Numbering", [format] { format("numbers"); });
+    button({}, "outdent", {}, "Decrease indent (Shift+Tab)", [format] { format("outdent"); });
+    button({}, "indent", {}, "Increase indent (Tab)", [format] { format("indent"); });
+    m_style = combo(120);
+    for (const auto &s : QList<QPair<QString, QString>>{{"Normal", "div"}, {"Heading 1", "h1"}, {"Heading 2", "h2"},
+                                                        {"Heading 3", "h3"}, {"Code", "pre"}, {"Quote", "blockquote"}})
+        m_style->addItem(s.first, s.second);
+    connect(m_style, &QComboBox::activated, this, [this, format] { format("style", m_style->currentData()); });
+    button({}, "todo", {}, "To-do", [format] { format("todo"); });
+    row->addWidget(separator());
+    button({}, "auto", {}, "Direction follows the first letter", [format] { format("dir", "auto"); });
+    button({}, "rtl", {}, "Right to left (Right Ctrl+Shift)", [format] { format("dir", "rtl"); });
+    button({}, "ltr", {}, "Left to right (Left Ctrl+Shift)", [format] { format("dir", "ltr"); });
+    button({}, "clear", {}, "Clear formatting", [format] { format("clear"); });
+    button({}, "link", "Copy link", "Copy a link to this line", [this] { view()->copyLineLink(); });
+
+    // ---- Insert
+    page();
+    button({}, "textbox", "Text box", "Text box", [this] { view()->insertTextBox(); });
+    button({}, "picture", "Picture", "Insert a picture", [this] {
+        const QStringList files = QFileDialog::getOpenFileNames(this, "Pictures", {}, "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.webp)");
+        for (const QString &f : files) view()->insertImageFile(f);
+    });
+    auto *pdf = button({}, "pdf", "PDF", "Insert a PDF", [] {});
+    connect(pdf, &QToolButton::clicked, this, [this, pdf] {
+        QMenu m(this);
+        m.addAction("As a new page…", this, [this] { addPdfPage(m_panes->currentSection()); });
+        m.addAction("Into this page…", this, [this] {
+            const QString path = QFileDialog::getOpenFileName(this, "PDF", {}, "PDF (*.pdf)");
+            if (path.isEmpty() || view()->pageId().isEmpty() || view()->isPdfPage()) return;
+            const auto sizes = PdfStore::get().pageSizes(path);
+            QFile f(path);
+            if (sizes.isEmpty() || !f.open(QIODevice::ReadOnly)) { toast("That PDF could not be opened"); return; }
+            const QString id = "f" + newId(), name = QFileInfo(path).fileName();
+            if (m_lib->addFile(id, name, "application/pdf", f.readAll(), true)) view()->insertPdf(id, name, sizes);
+        });
+        m.exec(pdf->mapToGlobal(QPoint(0, pdf->height())));
+    });
+    button({}, "templates", "Templates", "Templates", [this] {
+        TemplatesDialog d(m_lib, view()->paper().value("bg").toString().isEmpty() ? isLight(Theme::get().c(Theme::get().p().paper))
+                                                                                  : isLight(QColor(view()->paper().value("bg").toString())), this);
+        connect(&d, &TemplatesDialog::place, this, [this](const QString &src, double w, double h, bool keep) {
+            view()->insertTemplate(src, w, h, keep);
+        });
+        d.exec();
+    });
+    button({}, "date", "Date && time", "Date and time", [this] { view()->insertDateTime(); });
+    button({}, "textbox", "Table", "A table in a new text box", [this] {
+        view()->insertTextBox();
+        view()->formatText("table");
+    });
+    row->addWidget(separator());
+    button({}, "paste", "Paste link", "Put the copied link on the page", [this] { view()->pasteLink(); });
+    button({}, "link", "Copy page link", "Copy a link to this page", [this] { view()->copyPageLink(); });
+    row->addWidget(separator());
+    button({}, "page", "New page", "New page (Ctrl+N)", [this] { m_panes->newItem("page", m_panes->currentSection()); });
+    button({}, "section", "New section", "New section (Ctrl+Shift+N)", [this] { m_panes->newItem("section", m_panes->book()); });
+
+    // ---- Draw
+    page();
+    button("type", "type", "Type", "Type", [this] { setTool(Tool::Type); }, true);
+    button("lasso", "lasso", "Lasso", "Select by drawing around", [this] { setTool(Tool::Lasso); }, true);
+    auto *er = button("eraser", "eraser", "Eraser", "Eraser (click again for options)", [] {}, true);
+    connect(er, &QToolButton::clicked, this, [this, er] {
+        if (m_tools.tool != Tool::Eraser) { setTool(Tool::Eraser); return; }
+        er->setChecked(true);
+        QMenu m(this);
+        auto opt = [&](const QString &text, bool on, std::function<void()> fn) {
+            QAction *a = m.addAction(text, this, fn);
+            a->setCheckable(true);
+            a->setChecked(on);
+        };
+        opt("Whole stroke", m_tools.eraser == "stroke", [this] { m_tools.eraser = "stroke"; });
+        opt("Part of a stroke", m_tools.eraser == "part", [this] { m_tools.eraser = "part"; });
+        opt("Scribble to erase", m_tools.scribbleErase, [this] { m_tools.scribbleErase = !m_tools.scribbleErase; });
+        m.addSeparator();
+        m.addAction("Erase everything on this page…", this, [this] {
+            if (QMessageBox::question(this, "Erase ink", "Erase all the ink on this page? (Undo brings it back)") == QMessageBox::Yes)
+                view()->eraseAllInk();
+        });
+        m.exec(er->mapToGlobal(QPoint(0, er->height())));
+    });
+    row->addWidget(separator());
+    auto *pens = new QWidget;
+    m_penRow = new QHBoxLayout(pens);
+    m_penRow->setContentsMargins(0, 0, 0, 0);
+    m_penRow->setSpacing(0);
+    row->addWidget(pens);
+    auto *add = button({}, "plus", {}, "Add a pen or highlighter", [] {});
+    connect(add, &QToolButton::clicked, this, [this, add] {
+        QMenu m(this);
+        auto append = [this](const Pen &p) {
+            auto list = Theme::get().pens();
+            list << p;
+            Theme::get().setPens(list);
+            setTool(Tool::Pen, int(list.size()) - 1);
+        };
+        m.addAction("Add pen", this, [append] { append({false, "#4f8ff7", 3}); });
+        m.addAction("Add highlighter", this, [append] { append({true, "#6fd3ff", 20}); });
+        m.addSeparator();
+        m.addAction("Back to the 6 starting pens", this, [this] {
+            Theme::get().setPens(Theme::startingPens());
+            setTool(Tool::Pen, 0);
+        });
+        m.exec(add->mapToGlobal(QPoint(0, add->height())));
+    });
+    row->addWidget(separator());
+    auto *shape = button("shape", "shape", "Shape", "Shapes (click again to choose)", [] {}, true);
+    connect(shape, &QToolButton::clicked, this, [this, shape] {
+        if (m_tools.tool != Tool::Shape) { setTool(Tool::Shape); return; }
+        shape->setChecked(true);
+        QMenu m(this);
+        for (const auto &s : QList<QPair<QString, QString>>{{"line", "Line"}, {"arrow", "Arrow"}, {"rectangle", "Rectangle"}, {"ellipse", "Circle"}})
+            m.addAction(Theme::get().icon(s.first), s.second, this, [this, id = s.first] { m_tools.shape = id; });
+        m.exec(shape->mapToGlobal(QPoint(0, shape->height())));
+    });
+    button("ruler", "ruler", "Ruler", "Ruler", [this] {
+        m_tools.ruler = !m_tools.ruler;
+        view()->viewport()->update();
+        syncButtons();
+    }, true);
+    button("finger", "finger", "Finger draws", "Off: fingers scroll and zoom", [this] {
+        m_tools.fingerDraws = !m_tools.fingerDraws;
+        saveToolState(m_tools);
+        syncButtons();
+    }, true);
+
+    // ---- View
+    page();
+    auto *rules = button({}, "rules", "Rule lines", "Rule lines", [] {});
+    connect(rules, &QToolButton::clicked, this, [this, rules] {
+        QMenu m(this);
+        const QJsonObject p = view()->paper();
+        auto opt = [&](QMenu *to, const QString &text, bool on, std::function<void()> fn) {
+            QAction *a = to->addAction(text, this, fn);
+            a->setCheckable(true);
+            a->setChecked(on);
+        };
+        for (const auto &r : ruleStyles())
+            opt(&m, r.second, p.value("rule").toString() == r.first, [this, id = r.first] { view()->setPaper("rule", id); });
+        m.addSeparator();
+        QMenu *col = m.addMenu("Line colour");
+        for (const QString &c : {"blue", "gray", "green", "red", "purple"}) {
+            QColor q = ruleColor(c);
+            q.setAlpha(255);
+            opt(col, c, p.value("color").toString() == c, [this, c] { view()->setPaper("color", c); });
+            col->actions().last()->setIcon(Theme::dot(q));
+        }
+        opt(&m, "Red margin line", p.value("margin").toBool(true), [this, p] { view()->setPaper("margin", !p.value("margin").toBool(true)); });
+        m.addSeparator();
+        m.addAction("Always create pages like this", this, [this] {
+            Theme::get().setNewPagePaper(view()->paper());
+            toast("New pages will look like this one");
+        });
+        m.exec(rules->mapToGlobal(QPoint(0, rules->height())));
+    });
+    auto *bg = button({}, "palette", "Page colour", "Page colour", [] {});
+    connect(bg, &QToolButton::clicked, this, [this, bg] {
+        QMenu m(this);
+        m.addAction(Theme::dot({}), "No colour (follows the theme)", this, [this] { view()->setPaper("bg", QJsonValue()); });
+        auto group = [&](const QString &title, const QStringList &colors) {
+            QMenu *sub = m.addMenu(title);
+            for (const QString &c : colors) sub->addAction(Theme::dot(QColor(c)), c, this, [this, c] { view()->setPaper("bg", c); });
+        };
+        group("Dark", {"#0f1b2d", "#0d1f1f", "#12241a", "#2a0f10", "#141a33", "#10191c", "#172416", "#2e1214",
+                       "#1b1c38", "#14161f", "#1f2414", "#2a1a17", "#251634", "#2f1028", "#241f12", "#261a10"});
+        group("Light", {"#ffffff", "#fdf6e3", "#fff4e6", "#fdecef", "#f1f8e9", "#e8f5f3", "#e8f0fe", "#f3e8fd",
+                        "#fffde7", "#eceff1", "#f5f5f5", "#fbe9e7"});
+        m.addAction("Custom…", this, [this] {
+            const QColor c = QColorDialog::getColor(Qt::white, this, "Page colour");
+            if (c.isValid()) view()->setPaper("bg", c.name());
+        });
+        m.exec(bg->mapToGlobal(QPoint(0, bg->height())));
+    });
+    auto *themeBtn = button({}, "theme", "Theme", "Theme", [] {});
+    connect(themeBtn, &QToolButton::clicked, this, [this, themeBtn] {
+        QMenu m(this);
+        for (const Palette &p : palettes()) {
+            QAction *a = m.addAction(Theme::dot(Theme::get().c(p.paper)), p.name, this, [id = QString(p.id)] { Theme::get().setMode(id); });
+            a->setCheckable(false);
+        }
+        m.exec(themeBtn->mapToGlobal(QPoint(0, themeBtn->height())));
+    });
+    row->addWidget(separator());
+    button({}, "split", "Split view", "A second page on the right", [this] {
+        if (m_side) { closeAside(); return; }
+        const QString section = m_lib->ancestor(m_main->pageId(), "section").value("id").toString();
+        const auto pages = m_lib->children(section, {"page"});
+        QString other;
+        for (int i = 0; i < pages.size(); ++i) {
+            if (pages[i].value("id").toString() != m_main->pageId()) continue;
+            if (i + 1 < pages.size()) other = pages[i + 1].value("id").toString();
+            else if (i > 0) other = pages[i - 1].value("id").toString();
+        }
+        if (other.isEmpty()) toast("This section has no other page — right-click a page › Open on the right");
+        else openAside(other);
+    });
+    button("a4", "a4", "A4 guides", "Show the A4 sheets and their numbers", [this] {
+        view()->setPaper("a4", !view()->paper().value("a4").toBool());
+    }, true);
+    button("orient", "portrait", "Portrait", "Portrait or landscape", [this] {
+        view()->setPaper("orient", view()->paper().value("orient").toString() == "l" ? "p" : "l");
+    });
+    row->addWidget(separator());
+    button({}, "minus", {}, "Zoom out (Ctrl+−)", [this] { view()->setZoom(view()->zoom() / 1.25); });
+    m_zoomLabel = new QLabel("100%");
+    m_zoomLabel->setFixedWidth(46);
+    m_zoomLabel->setAlignment(Qt::AlignCenter);
+    row->addWidget(m_zoomLabel);
+    button({}, "plus", {}, "Zoom in (Ctrl++)", [this] { view()->setZoom(view()->zoom() * 1.25); });
+    button({}, "fit", "Fit", "One A4 page across (Ctrl+0)", [this] { view()->fitWidth(); });
+    row->addWidget(separator());
+    button({}, "print", "Print / PDF", "Print or save as PDF (Ctrl+P)", [this] { print(); });
+    button("read", "read", "Reading mode", "Look without changing anything", [this] {
+        view()->setReadOnly(!view()->readOnly());
+        syncButtons();
+    }, true);
+
+    connect(m_tabs, &QTabBar::currentChanged, m_stack, &QStackedWidget::setCurrentIndex);
+    rebuildPenButtons();
+}
+
+static QIcon penIcon(const Pen &p, bool held) {
+    const Theme &th = Theme::get();
+    const QColor c = p.color == "auto" ? th.c(th.p().ink) : QColor(p.color);
+    const QPixmap tip = th.tinted(p.highlighter ? "IconHighlighter" : "IconPen", c, 34);
+    QPixmap px(72, 72);
+    px.fill(Qt::transparent);
+    QPainter g(&px);
+    g.setRenderHint(QPainter::SmoothPixmapTransform);
+    // the pen in hand stands a little higher
+    g.drawPixmap(QRect(4, held ? 0 : 10, 64, 64), tip);
+    return QIcon(px);
+}
+
+void MainWindow::rebuildPenButtons() {
+    for (QToolButton *b : std::as_const(m_penButtons)) { b->hide(); b->deleteLater(); }
+    m_penButtons.clear();
+    const auto pens = Theme::get().pens();
+    int nPen = 0, nHl = 0;
+    for (int i = 0; i < pens.size(); ++i) {
+        auto *b = new QToolButton;
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setCheckable(true);
+        b->setIconSize(QSize(34, 34));
+        b->setFixedSize(40, 44);
+        b->setToolTip(pens[i].highlighter ? QString("Highlighter %1").arg(++nHl) : QString("Pen %1").arg(++nPen));
+        b->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(b, &QToolButton::customContextMenuRequested, this, [this, i] { penEditor(i); });
+        connect(b, &QToolButton::clicked, this, [this, i] {
+            if ((m_tools.tool == Tool::Pen || m_tools.tool == Tool::Shape) && m_tools.pen == i) {
+                penEditor(i);
+                syncButtons();
+            } else {
+                setTool(m_tools.tool == Tool::Shape ? Tool::Shape : Tool::Pen, i);
+            }
+        });
+        m_penRow->addWidget(b);
+        m_penButtons << b;
+    }
+}
+
+void MainWindow::penEditor(int index) {
+    auto pens = Theme::get().pens();
+    if (index < 0 || index >= pens.size()) return;
+    const Pen p = pens[index];
+    QMenu m(this);
+    auto change = [this, index](std::function<void(Pen &)> fn) {
+        auto list = Theme::get().pens();
+        if (index >= list.size()) return;
+        fn(list[index]);
+        Theme::get().setPens(list);
+    };
+    QAction *kindPen = m.addAction("Pen", this, [change] { change([](Pen &x) { x.highlighter = false; x.width = 3; x.color = "auto"; }); });
+    QAction *kindHl = m.addAction("Highlighter", this, [change] { change([](Pen &x) { x.highlighter = true; x.width = 20; x.color = "#ffe14d"; }); });
+    kindPen->setCheckable(true);
+    kindPen->setChecked(!p.highlighter);
+    kindHl->setCheckable(true);
+    kindHl->setChecked(p.highlighter);
+    m.addSeparator();
+    const QStringList colors = p.highlighter
+        ? QStringList{"#ffe14d", "#7dff9a", "#6fd3ff", "#ff9ad5", "#ffa94d", "#c9a2ff"}
+        : QStringList{"auto", "#e5534b", "#f08c3a", "#e8c547", "#3fbf7f", "#2fb5b5", "#4f8ff7", "#986ee2", "#e46fb4", "#8e8e94"};
+    auto strip = [&](QWidget *w) {
+        auto *a = new QWidgetAction(&m);
+        a->setDefaultWidget(w);
+        m.addAction(a);
+    };
+    auto *cw = new QWidget;
+    auto *cl = new QHBoxLayout(cw);
+    for (const QString &c : colors) {
+        auto *b = new QToolButton;
+        b->setIcon(Theme::dot(c == "auto" ? Theme::get().c(Theme::get().p().ink) : QColor(c)));
+        b->setCheckable(true);
+        b->setChecked(c == p.color);
+        connect(b, &QToolButton::clicked, &m, [&m, change, c] { change([c](Pen &x) { x.color = c; }); m.close(); });
+        cl->addWidget(b);
+    }
+    auto *custom = new QToolButton;
+    custom->setText("…");
+    connect(custom, &QToolButton::clicked, &m, [this, &m, change] {
+        m.close();
+        const QColor c = QColorDialog::getColor(Qt::white, this, "Ink colour");
+        if (c.isValid()) change([c](Pen &x) { x.color = c.name(); });
+    });
+    cl->addWidget(custom);
+    strip(cw);
+    auto *sw = new QWidget;
+    auto *sl = new QHBoxLayout(sw);
+    const QList<double> sizes = p.highlighter ? QList<double>{8, 14, 20, 28, 38} : QList<double>{1.5, 3, 5, 8, 12};
+    for (double s : sizes) {
+        auto *b = new QToolButton;
+        b->setText(QString::number(s));
+        b->setCheckable(true);
+        b->setChecked(std::abs(p.width - s) < 0.3);
+        connect(b, &QToolButton::clicked, &m, [&m, change, s] { change([s](Pen &x) { x.width = s; }); m.close(); });
+        sl->addWidget(b);
+    }
+    strip(sw);
+    m.addSeparator();
+    auto shift = [this, index](int d) {
+        auto list = Theme::get().pens();
+        const int to = index + d;
+        if (to < 0 || to >= list.size()) return;
+        list.swapItemsAt(index, to);
+        m_tools.pen = to;
+        Theme::get().setPens(list);
+    };
+    m.addAction("Move left", this, [shift] { shift(-1); });
+    m.addAction("Move right", this, [shift] { shift(1); });
+    QAction *del = m.addAction("Delete", this, [this, index] {
+        auto list = Theme::get().pens();
+        if (list.size() <= 1 || index >= list.size()) return;
+        list.removeAt(index);
+        m_tools.pen = 0;
+        Theme::get().setPens(list);
+    });
+    del->setEnabled(pens.size() > 1);
+    const QToolButton *at = m_penButtons.value(index);
+    m.exec(at ? at->mapToGlobal(QPoint(0, at->height())) : QCursor::pos());
+}
+
+void MainWindow::setTool(Tool t, int pen) {
+    m_tools.tool = t;
+    if (pen >= 0) m_tools.pen = pen;
+    saveToolState(m_tools);
+    syncButtons();
+}
+
+void MainWindow::syncButtons() {
+    if (!m_main) return;
+    PageView *v = view();
+    auto check = [&](const QString &k, bool on) {
+        if (QToolButton *b = m_buttons.value(k)) b->setChecked(on);
+    };
+    check("type", m_tools.tool == Tool::Type);
+    check("lasso", m_tools.tool == Tool::Lasso);
+    check("eraser", m_tools.tool == Tool::Eraser);
+    check("shape", m_tools.tool == Tool::Shape);
+    check("ruler", m_tools.ruler);
+    check("finger", m_tools.fingerDraws);
+    check("read", v->readOnly());
+    check("a4", v->paper().value("a4").toBool());
+    if (auto *o = m_buttons.value("orient")) o->setText(v->paper().value("orient").toString() == "l" ? "Landscape" : "Portrait");
+    const auto pens = Theme::get().pens();
+    for (int i = 0; i < m_penButtons.size() && i < pens.size(); ++i) {
+        const bool held = (m_tools.tool == Tool::Pen || m_tools.tool == Tool::Shape) && m_tools.pen == i;
+        m_penButtons[i]->setChecked(held);
+        m_penButtons[i]->setIcon(penIcon(pens[i], held));
+    }
+    const QTextCursor c = v->textCursorNow();
+    const QTextCharFormat f = c.isNull() ? QTextCharFormat() : c.charFormat();
+    check("bold", !c.isNull() && f.fontWeight() >= QFont::Bold);
+    check("italic", f.fontItalic());
+    check("underline", f.fontUnderline() && !f.isAnchor());
+    check("strike", f.fontStrikeOut());
+    if (!c.isNull()) {
+        const int px = f.intProperty(QTextFormat::FontPixelSize);
+        if (px) m_size->setCurrentIndex(m_size->findData(px));
+        const int s = m_style->findData(c.blockFormat().stringProperty(rich::TagProp));
+        m_style->setCurrentIndex(s < 0 ? 0 : s);
+    }
+    if (m_zoomLabel) m_zoomLabel->setText(QString::number(int(std::round(v->zoom() * 100))) + "%");
+}
+
+void MainWindow::restyle() {
+    qApp->setStyleSheet(Theme::get().styleSheet());
+    for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second));
+    for (PageView *p : {m_main, m_side})
+        if (p) p->restyle();
+    syncButtons();
+    updateCloud();
+}
+
+void MainWindow::updateCloud() {
+    QToolButton *b = m_buttons.value("cloud");
+    if (!b) return;
+    const int n = int(m_server->devices().size());
+    const QColor c = !m_server->isListening() ? QColor("#e5534b") : n ? QColor("#3fbf7f") : QColor();
+    b->setIcon(Theme::get().icon("cloud", c));
+    b->setText(n ? QString::number(n) : QString());
+    b->setToolButtonStyle(n ? Qt::ToolButtonTextBesideIcon : Qt::ToolButtonIconOnly);
+    b->setToolTip(!m_server->isListening() ? "Sync server is not running: " + m_server->error()
+                  : n ? QString("%1 device(s) connected").arg(n) : "Sync server is running — no device connected");
+}
+
+// ---------------------------------------------------------------- actions
+
+void MainWindow::buildShortcuts() {
+    auto key = [this](const QKeySequence &k, std::function<void()> fn) {
+        connect(new QShortcut(k, this), &QShortcut::activated, this, fn);
+    };
+    key(QKeySequence("Ctrl+N"), [this] { m_panes->newItem("page", m_panes->currentSection()); });
+    key(QKeySequence("Ctrl+Shift+N"), [this] { m_panes->newItem("section", m_panes->book()); });
+    key(QKeySequence("Ctrl+F"), [this] { m_buttons.value("search")->click(); });
+    key(QKeySequence("Ctrl+P"), [this] { print(); });
+    key(QKeySequence("Ctrl++"), [this] { view()->setZoom(view()->zoom() * 1.25); });
+    key(QKeySequence("Ctrl+="), [this] { view()->setZoom(view()->zoom() * 1.25); });
+    key(QKeySequence("Ctrl+-"), [this] { view()->setZoom(view()->zoom() / 1.25); });
+    key(QKeySequence("Ctrl+0"), [this] { view()->fitWidth(); });
+}
+
+void MainWindow::addPdfPage(const QString &sectionId) {
+    if (sectionId.isEmpty()) { toast("Make a section first"); return; }
+    const QString path = QFileDialog::getOpenFileName(this, "PDF", {}, "PDF (*.pdf)");
+    if (!path.isEmpty()) importPdf(path, sectionId);
+}
+
+void MainWindow::importPdf(const QString &path, const QString &sectionId) {
+    const QString section = sectionId.isEmpty() ? m_panes->currentSection() : sectionId;
+    if (section.isEmpty()) { toast("Make a section first"); return; }
+    const auto sizes = PdfStore::get().pageSizes(path);
+    QFile f(path);
+    if (sizes.isEmpty() || !f.open(QIODevice::ReadOnly)) { toast("That PDF could not be opened"); return; }
+    if (f.size() > 200ll * 1024 * 1024) { toast("That PDF is too large to sync (over 200 MB)"); return; }
+    const QString fileId = "f" + newId(), name = QFileInfo(path).completeBaseName();
+    if (!m_lib->addFile(fileId, QFileInfo(path).fileName(), "application/pdf", f.readAll(), true)) {
+        toast("Could not save the PDF");
+        return;
+    }
+    const QString id = m_lib->addItem("page", section, name, {{"kind", "pdf"}});
+    QJsonArray pages;
+    for (const QSizeF &s : sizes) pages << QJsonArray{std::round(s.width() * 10) / 10, std::round(s.height() * 10) / 10};
+    QJsonObject paper = defaultPaper();
+    paper.insert("rule", "none");
+    paper.insert("margin", false);
+    m_lib->saveLocal(Kind::Doc, {{"id", id}, {"paper", paper}, {"strokes", QJsonArray()}, {"blocks", QJsonArray()},
+                                 {"images", QJsonArray()},
+                                 {"pdfs", QJsonArray{QJsonObject{{"id", newId()}, {"file", fileId}, {"name", name},
+                                                                 {"x", 40}, {"y", 110}, {"w", 794}, {"pages", pages}}}}});
+    openPage(id);
+}
+
+void MainWindow::print() {
+    PageView *v = view();
+    if (v->pageId().isEmpty()) return;
+    v->save();
+    QPrinter printer(QPrinter::HighResolution);
+    QString name = m_lib->item(v->pageId()).value("title").toString();
+    static const QRegularExpression bad("[^\\p{L}\\p{N} ._-]");
+    name.remove(bad);
+    printer.setDocName(name.trimmed().isEmpty() ? "Shadow Note page" : name.trimmed());
+    printer.setPageLayout(QPageLayout(QPageSize(QPageSize::A4),
+                                      v->paper().value("orient").toString() == "l" ? QPageLayout::Landscape : QPageLayout::Portrait,
+                                      QMarginsF(0, 0, 0, 0)));
+    printer.setFullPage(true);
+    QMenu m(this);
+    QAction *pdf = m.addAction(Theme::get().icon("pdf"), "Save as PDF…");
+    QAction *paper = m.addAction(Theme::get().icon("print"), "Print…");
+    QAction *picked = m.exec(QCursor::pos());
+    if (picked == pdf) {
+        const QString path = QFileDialog::getSaveFileName(this, "Save as PDF", QDir::home().filePath(printer.docName() + ".pdf"), "PDF (*.pdf)");
+        if (path.isEmpty()) return;
+        printer.setOutputFormat(QPrinter::PdfFormat);
+        printer.setOutputFileName(path);
+        printPage(m_lib, *v, printer);
+        toast("Saved " + QFileInfo(path).fileName());
+    } else if (picked == paper) {
+        QPrintDialog dialog(&printer, this);
+        dialog.setOption(QAbstractPrintDialog::PrintPageRange);
+        if (dialog.exec() == QDialog::Accepted) printPage(m_lib, *v, printer);
+    }
+}
+
+void MainWindow::toast(const QString &text) {
+    m_toast->setText(text);
+    m_toast->adjustSize();
+    m_toast->move((centralWidget()->width() - m_toast->width()) / 2, centralWidget()->height() - m_toast->height() - 24);
+    m_toast->show();
+    m_toast->raise();
+    m_toastTimer.start();
+}
+
+// ---------------------------------------------------------------- tray and closing
+
+void MainWindow::buildTray() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
+    m_tray = new QSystemTrayIcon(QIcon(":/icons/AppIcon.png"), this);
+    m_tray->setToolTip("Shadow Note — sync server");
+    auto *m = new QMenu(this);
+    m->addAction("Open Shadow Note", this, &MainWindow::showFromTray);
+    m->addSeparator();
+    m->addAction("Quit (stops syncing)", this, &MainWindow::quit);
+    m_tray->setContextMenu(m);
+    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason r) {
+        if (r == QSystemTrayIcon::Trigger || r == QSystemTrayIcon::DoubleClick) showFromTray();
+    });
+    m_tray->show();
+}
+
+void MainWindow::showFromTray() {
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::quit() {
+    m_quitting = true;
+    close();
+    qApp->quit();
+}
+
+void MainWindow::closeEvent(QCloseEvent *e) {
+    for (PageView *p : {m_main, m_side})
+        if (p) p->save();
+    Theme::get().prefs().setValue("window/geometry", saveGeometry());
+    if (!m_quitting && m_tray && Theme::get().prefs().value("server/tray", true).toBool()) {
+        hide();
+        e->ignore();
+        if (!m_saidTray) {
+            m_saidTray = true;
+            m_tray->showMessage("Shadow Note", "Still syncing in the tray. Right-click the icon to quit.");
+        }
+        return;
+    }
+    e->accept();
+    qApp->quit();
+}
+
+} // namespace sn

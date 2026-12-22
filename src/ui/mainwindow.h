@@ -1,0 +1,72 @@
+#pragma once
+#include "canvas/pageview.h"
+#include "sync/syncserver.h"
+#include <QMainWindow>
+#include <QSystemTrayIcon>
+
+class QComboBox;
+class QLabel;
+class QSplitter;
+class QStackedWidget;
+class QTabBar;
+class QToolButton;
+class QHBoxLayout;
+
+namespace sn {
+
+class Panes;
+
+class MainWindow : public QMainWindow {
+    Q_OBJECT
+public:
+    MainWindow(Library *lib, SyncServer *server);
+    void showFromTray();
+    /// Open a PDF handed to the program (drag and drop, "Open with").
+    void importPdf(const QString &path, const QString &sectionId = {});
+
+protected:
+    void closeEvent(QCloseEvent *e) override;
+
+private:
+    void buildTopBar();
+    void buildRibbon();
+    void buildShortcuts();
+    void buildTray();
+    void rebuildPenButtons();
+    void restyle();
+    void syncButtons();
+    PageView *makeView();
+    PageView *view() const { return m_active ? m_active : m_main; }
+    void openPage(const QString &id, const QString &block = {});
+    void openAside(const QString &id);
+    void closeAside();
+    void addPdfPage(const QString &sectionId);
+    void print();
+    void toast(const QString &text);
+    void setTool(Tool t, int pen = -1);
+    void penEditor(int index);
+    void updateCloud();
+    void quit();
+
+    Library *m_lib;
+    SyncServer *m_server;
+    ToolState m_tools;
+    Panes *m_panes = nullptr;
+    QSplitter *m_split = nullptr, *m_views = nullptr;
+    PageView *m_main = nullptr, *m_side = nullptr, *m_active = nullptr;
+    QWidget *m_sideBox = nullptr, *m_topBar = nullptr, *m_ribbon = nullptr;
+    QStackedWidget *m_stack = nullptr;
+    QTabBar *m_tabs = nullptr;
+    QLabel *m_bookLabel = nullptr, *m_toast = nullptr;
+    QTimer m_toastTimer;
+    QHBoxLayout *m_penRow = nullptr;
+    QList<QToolButton *> m_penButtons;
+    QHash<QString, QToolButton *> m_buttons;
+    QList<QPair<QToolButton *, QString>> m_icons;
+    QComboBox *m_font = nullptr, *m_size = nullptr, *m_style = nullptr;
+    QLabel *m_zoomLabel = nullptr;
+    QSystemTrayIcon *m_tray = nullptr;
+    bool m_quitting = false, m_saidTray = false;
+};
+
+} // namespace sn

@@ -1,0 +1,67 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.8.3
+          arch: win64_msvc2022_64
+          modules: qtwebsockets qtpdf
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        shell: pwsh
+        run: .\build.ps1 -Deploy -Qt $env:QT_ROOT_DIR
+      - name: Sync tests
+        run: node tests/sync_test.mjs build/Release/snserve.exe
+      - name: Window tests
+        shell: pwsh
+        run: |
+          .\build\Release\ui_test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShadowNote-windows
+          path: dist
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.8.3
+          arch: linux_gcc_64
+          modules: qtwebsockets qtpdf
+          cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+      - name: Sync tests
+        run: node tests/sync_test.mjs build/snserve
+      - name: Package
+        run: |
+          cmake --install build --prefix "$PWD/ShadowNote"
+          tar -czf ShadowNote-linux.tar.gz ShadowNote
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ShadowNote-linux
+          path: ShadowNote-linux.tar.gz

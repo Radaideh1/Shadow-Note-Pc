@@ -8,10 +8,13 @@ if (-not (Test-Path $cmake)) { $cmake = "cmake" }
 $app = if ($CoreOnly) { "OFF" } else { "ON" }
 & $cmake -S . -B build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_PREFIX_PATH=$Qt" "-DSN_APP=$app"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-& $cmake --build build --config Release --parallel
+& $cmake --build build --config Release --parallel -- /nodeReuse:false /v:minimal
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 if ($Deploy -and -not $CoreOnly) {
     New-Item -ItemType Directory -Force dist | Out-Null
     Copy-Item build\Release\ShadowNote.exe dist -Force
-    & "$Qt\bin\windeployqt.exe" --release --compiler-runtime dist\ShadowNote.exe
+    # windeployqt writes harmless warnings to stderr, which "Stop" would turn into a failure
+    $ErrorActionPreference = "Continue"
+    & "$Qt\bin\windeployqt.exe" --release --force --compiler-runtime dist\ShadowNote.exe
+    exit $LASTEXITCODE
 }

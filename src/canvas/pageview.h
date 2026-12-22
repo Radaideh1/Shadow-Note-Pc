@@ -1,0 +1,274 @@
+// One page on screen: the board, everything on it, and all the ways of editing it.
+#pragma once
+#include "core/library.h"
+#include "ink.h"
+#include "paint.h"
+#include "richtext.h"
+#include <QElapsedTimer>
+#include <QFrame>
+#include <QGraphicsTextItem>
+#include <QGraphicsView>
+#include <QPointer>
+#include <QSet>
+#include <QTimer>
+
+class QToolButton;
+class QTouchEvent;
+
+namespace sn {
+
+class PageView;
+class InkLayer;
+
+enum class Tool { Type, Lasso, Eraser, Pen, Shape };
+
+/// Which tool is in hand; shared by both sides of a split view.
+struct ToolState {
+    Tool tool = Tool::Type;
+    int pen = 0;          // index in the pen list
+    QString shape = "line";
+    QString eraser = "stroke"; // "stroke" | "part"
+    bool scribbleErase = true;
+    bool fingerDraws = false;
+    bool penAlwaysDraws = true;
+    bool palmRejection = true;
+    QString hand = "rb";  // right/left + above/beside/below (a, s, b)
+    bool ruler = false;
+    int textSize = 18;
+};
+
+class TextBox : public QGraphicsTextItem {
+    Q_OBJECT
+public:
+    explicit TextBox(const QString &id) : m_id(id) {}
+    QString id() const { return m_id; }
+    PageView *view = nullptr;
+
+protected:
+    void keyPressEvent(QKeyEvent *e) override;
+    void focusInEvent(QFocusEvent *e) override;
+    void focusOutEvent(QFocusEvent *e) override;
+
+private:
+    QString m_id;
+};
+
+struct PageData {
+    QList<Stroke> strokes;
+    QList<QJsonObject> blocks, images, pdfs;
+};
+
+class PageView : public QGraphicsView {
+    Q_OBJECT
+public:
+    PageView(Library *lib, ToolState *tools, QWidget *parent = nullptr);
+    ~PageView() override;
+
+    void open(const QString &id);
+    void close();
+    QString pageId() const { return m_id; }
+    bool isPdfPage() const { return m_pdfPage; }
+    void save();      // write what is waiting
+    void reload();    // the page changed on disk (sync)
+    void restyle();   // theme, pens or settings changed
+
+    QJsonObject paper() const { return m_paper; }
+    void setPaper(const QString &key, const QJsonValue &v);
+
+    void undo();
+    void redo();
+
+    // view
+    double zoom() const { return transform().m11(); }
+    void setZoom(double z, const QPoint &anchor = {-1, -1});
+    void fitWidth();
+    bool readOnly() const { return m_readOnly; }
+    void setReadOnly(bool on);
+    void toolsChanged();
+
+    // text (the box being edited, or the last one)
+    QTextCursor textCursorNow() const;
+    void formatText(const QString &what, const QVariant &value = {});
+
+    // inserting
+    void insertTextBox();
+    void insertHtml(const QString &html, QPointF at = {-1, -1}, double width = 0);
+    void insertImage(const QImage &img, QPointF at = {-1, -1});
+    bool insertImageFile(const QString &path);
+    void insertTemplate(const QString &src, double w, double h, bool keep);
+    bool insertPdf(const QString &fileId, const QString &name, const QList<QSizeF> &sizes);
+    void removePdfs();
+    void insertDateTime();
+    void pasteLink();
+    void copyPageLink();
+    void copyLineLink();
+    void paste();
+    void copySelection();
+    void duplicateSelection();
+    void deleteSelection();
+    void eraseAllInk();
+    void newTemplateFromPage();
+    void scrollToBlock(const QString &blockId);
+    void gotoPdfPage(int index);
+    int pdfPageCount() const { return int(m_pdfRects.size()); }
+    const PageData &data() const { return m_data; }
+
+signals:
+    void toast(const QString &text);
+    void linkActivated(const QString &page, const QString &block);
+    void activated(sn::PageView *view);
+    void stateChanged();  // zoom, undo, cursor format
+    void toolPicked();    // the wheel or the pen changed the tool
+    void saved(const QString &id);
+
+protected:
+    void drawBackground(QPainter *g, const QRectF &rect) override;
+    void drawForeground(QPainter *g, const QRectF &rect) override;
+    bool viewportEvent(QEvent *e) override;
+    void mousePressEvent(QMouseEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
+    void mouseReleaseEvent(QMouseEvent *e) override;
+    void mouseDoubleClickEvent(QMouseEvent *e) override;
+    void wheelEvent(QWheelEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+    void keyReleaseEvent(QKeyEvent *e) override;
+    void contextMenuEvent(QContextMenuEvent *e) override;
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dragMoveEvent(QDragMoveEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
+    void scrollContentsBy(int dx, int dy) override;
+
+private:
+    friend class TextBox;
+    friend class InkLayer;
+    enum class Src { Mouse, Pen, PenEraser, Finger };
+    enum class Act {
+        None, Draw, Erase, Lasso, Shape, Pan, Marquee, MoveSel, MoveImage, SizeImage, TurnImage,
+        MoveBlock, SizeBlock, MoveRuler, TurnRuler, Wheel, TextPass
+    };
+
+    // building the scene
+    void rebuild();
+    void layoutBoard();
+    void placeImages();
+    TextBox *addTextItem(const QJsonObject &b);
+    void styleTextBox(TextBox *t);
+    rich::Style textStyle() const;
+    QColor paperColor() const;
+    QColor inkColor() const;
+    bool lightPage() const { return isLight(paperColor()); }
+    static bool isLight(const QColor &c) { return 0.299 * c.redF() + 0.587 * c.greenF() + 0.114 * c.blueF() > 0.55; }
+    void inkChanged(const QRectF &area = {});
+
+    // data
+    void commitTexts();
+    void markDirty();
+    void pushUndo();             // before a change
+    void restoreData(const PageData &d);
+    int blockIndex(const QString &id) const;
+    int imageIndex(const QString &id) const;
+    double blockHeight(const QString &id) const;
+
+    // pointer
+    void press(QPointF vp, double pressure, Src src, Qt::MouseButton button, Qt::KeyboardModifiers mods);
+    void move(QPointF vp, double pressure);
+    void release(QPointF vp);
+    void startInk(QPointF scene, double pressure, Src src);
+    void finishInk();
+    void cancelInk();
+    void onHold();
+    void eraseAt(QPointF scene);
+    void finishLasso();
+    void selectInside(const QPolygonF &poly, bool rect);
+    void clearSelection();
+    QRectF selectionRect() const;
+    void updateBars();
+    void flashRect(const QRectF &r);
+    QPointF viewSpot() const; // where new things go
+    QPointF toScene(QPointF vp) const { return viewportTransform().inverted().map(vp); }
+
+    // ruler and wheel
+    QTransform rulerTransform() const;
+    void paintRuler(QPainter &g);
+    void openWheel(QPointF vp);
+    void paintWheel(QPainter &g);
+    int wheelAt(QPointF vp) const;
+    void pickWheel(int i);
+
+    bool touch(QTouchEvent *e);
+    bool isPalm(QPointF vp) const;
+
+    Library *m_lib;
+    ToolState *m_tools;
+    QGraphicsScene m_scene;
+    QString m_id;
+    bool m_pdfPage = false, m_readOnly = false, m_dirty = false, m_loading = false;
+    QJsonObject m_docRaw, m_paper;
+    PageData m_data;
+    QList<PdfRect> m_pdfRects;
+    QList<PageData> m_undo, m_redo;
+    QSizeF m_board;
+    QTimer m_saveTimer, m_holdTimer, m_titleTimer;
+
+    InkLayer *m_hl = nullptr, *m_pen = nullptr;
+    QList<QGraphicsItem *> m_pictureItems, m_pdfItems;
+    QHash<QString, TextBox *> m_boxes;
+    QSet<QString> m_edited; // boxes whose text changed since the last commit
+    QGraphicsTextItem *m_title = nullptr;
+    QGraphicsSimpleTextItem *m_date = nullptr;
+    QPointer<TextBox> m_lastBox;
+    PageData m_textBefore;
+    bool m_textUndoPending = false;
+
+    // gesture in progress
+    Act m_act = Act::None;
+    Src m_src = Src::Mouse;
+    QPointF m_start, m_last, m_startVp, m_lastVp;
+    Stroke m_live;
+    bool m_hasLive = false, m_straightened = false;
+    QPolygonF m_path;
+    QList<QPolygonF> m_shape;
+    QRectF m_marquee;
+    bool m_erasedSomething = false;
+    QElapsedTimer m_penClock;
+    QPointF m_penPos;
+    bool m_penDown = false;
+
+    // selection
+    QSet<int> m_selStrokes;
+    QSet<QString> m_selBlocks, m_selImages;
+    QPointF m_selOffset;
+    QString m_selImage, m_selBlock;
+    QJsonObject m_imageBefore;
+    int m_corner = -1;
+
+    // ruler
+    QPointF m_rulerPos;
+    double m_rulerAngle = 0;
+    bool m_rulerPlaced = false;
+
+    // wheel
+    bool m_wheelOpen = false;
+    QPointF m_wheelPos;
+    int m_wheelHover = -1;
+
+    // touch
+    int m_fingers = 0;
+    double m_pinchDist = 0;
+    QPointF m_pinchMid;
+
+    QRectF m_flash;
+    QTimer m_flashTimer;
+    QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_blkBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
+    QToolButton *m_pill = nullptr, *m_lockBtn = nullptr;
+    QString m_ctrlSide;
+    bool m_dirChord = false;
+
+    void buildBars();
+    void buildCard();
+    void updatePill();
+    void togglePagesPanel();
+};
+
+} // namespace sn

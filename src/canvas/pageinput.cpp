@@ -1,0 +1,1146 @@
+// Pen, mouse, touch and keys on the page: drawing, erasing, lasso, shapes, the ruler and the tool wheel.
+#include "pageview.h"
+#include "ui/theme.h"
+#include <QAbstractTextDocumentLayout>
+#include <QApplication>
+#include <QTextTable>
+#include <QClipboard>
+#include <QDesktopServices>
+#include <QFileDialog>
+#include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMenu>
+#include <QMimeData>
+#include <QScrollBar>
+#include <QTabletEvent>
+#include <QTextDocumentFragment>
+#include <QTextList>
+#include <QTouchEvent>
+#include <QUrl>
+#include <cmath>
+
+namespace sn {
+
+static constexpr double kRulerLen = 520, kRulerH = 64;
+
+static Pen heldPen(const ToolState &t) {
+    const auto pens = Theme::get().pens();
+    return pens.value(std::clamp(t.pen, 0, int(pens.size()) - 1));
+}
+
+// ---------------------------------------------------------------- events from the devices
+
+bool PageView::viewportEvent(QEvent *e) {
+    switch (e->type()) {
+    case QEvent::TabletPress:
+    case QEvent::TabletMove:
+    case QEvent::TabletRelease: {
+        auto *t = static_cast<QTabletEvent *>(e);
+        const bool eraser = t->pointerType() == QPointingDevice::PointerType::Eraser;
+        m_penPos = t->position();
+        m_penClock.start();
+        if (e->type() == QEvent::TabletPress) {
+            emit activated(this);
+            // pen on a button bar: let it work as a mouse
+            if (QWidget *w = viewport()->childAt(t->position().toPoint()); w) { t->ignore(); return true; }
+            m_penDown = true;
+            press(t->position(), t->pressure(), eraser ? Src::PenEraser : Src::Pen, t->button(), t->modifiers());
+        } else if (e->type() == QEvent::TabletMove) {
+            if (!m_penDown) { t->accept(); return true; }
+            move(t->position(), t->pressure());
+        } else {
+            if (!m_penDown) { t->ignore(); return true; }
+            m_penDown = false;
+            release(t->position());
+        }
+        t->accept(); // no mouse event is made up from it
+        return true;
+    }
+    case QEvent::TouchBegin:
+    case QEvent::TouchUpdate:
+    case QEvent::TouchEnd:
+    case QEvent::TouchCancel:
+        return touch(static_cast<QTouchEvent *>(e));
+    default:
+        break;
+    }
+    return QGraphicsView::viewportEvent(e);
+}
+
+bool PageView::isPalm(QPointF p) const {
+    if (!m_tools->palmRejection || !m_penClock.isValid()) return false;
+    if (!m_penDown && m_penClock.elapsed() > 1200) return false;
+    const bool right = !m_tools->hand.startsWith('l');
+    const QChar pos = m_tools->hand.size() > 1 ? m_tools->hand[1] : QChar('b');
+    double dx = p.x() - m_penPos.x();
+    const double dy = p.y() - m_penPos.y();
+    if (!right) dx = -dx;
+    const double top = pos == 'a' ? -420 : pos == 's' ? -200 : -60;
+    return dx > -90 && dx < 620 && dy > top && dy < 620;
+}
+
+bool PageView::touch(QTouchEvent *e) {
+    e->accept();
+    QList<QPointF> pts;
+    for (const QEventPoint &p : e->points())
+        if (p.state() != QEventPoint::Released && !isPalm(p.position())) pts << p.position();
+    if (e->type() == QEvent::TouchEnd || e->type() == QEvent::TouchCancel) {
+        if (m_fingers == 1 && m_src == Src::Finger && m_act != Act::None) release(m_lastVp);
+        m_fingers = 0;
+        return true;
+    }
+    if (pts.size() >= 2) {
+        const QPointF mid = (pts[0] + pts[1]) / 2;
+        const double dist = QLineF(pts[0], pts[1]).length();
+        if (m_fingers != 2) {
+            cancelInk();
+            m_fingers = 2;
+        } else if (m_pinchDist > 1) {
+            setZoom(zoom() * dist / m_pinchDist, mid.toPoint());
+            horizontalScrollBar()->setValue(horizontalScrollBar()->value() - int(mid.x() - m_pinchMid.x()));
+            verticalScrollBar()->setValue(verticalScrollBar()->value() - int(mid.y() - m_pinchMid.y()));
+        }
+        m_pinchDist = dist;
+        m_pinchMid = mid;
+    } else if (pts.size() == 1 && m_fingers < 2) {
+        if (m_fingers == 0) {
+            m_fingers = 1;
+            emit activated(this);
+            press(pts[0], 0.5, Src::Finger, Qt::LeftButton, {});
+        } else {
+            move(pts[0], 0.5);
+        }
+    }
+    return true;
+}
+
+void PageView::mousePressEvent(QMouseEvent *e) {
+    emit activated(this);
+    if (e->source() != Qt::MouseEventNotSynthesized) { e->accept(); return; }
+    if (e->button() == Qt::MiddleButton) {
+        m_act = Act::Pan;
+        m_lastVp = e->position();
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
+    if (e->button() == Qt::RightButton) {
+        // right button: the tool wheel while drawing, a menu while typing
+        if (m_tools->tool != Tool::Type && !m_readOnly && !m_id.isEmpty()) openWheel(e->position());
+        return;
+    }
+    press(e->position(), 0.5, Src::Mouse, e->button(), e->modifiers());
+    if (m_act == Act::TextPass) QGraphicsView::mousePressEvent(e);
+}
+
+void PageView::mouseMoveEvent(QMouseEvent *e) {
+    if (e->source() != Qt::MouseEventNotSynthesized) return;
+    if (m_act == Act::TextPass || (m_act == Act::None && !m_wheelOpen)) {
+        QGraphicsView::mouseMoveEvent(e);
+        // the pointer says what a press would do
+        const QPointF s = toScene(e->position());
+        Qt::CursorShape shape = m_tools->tool == Tool::Type && !m_readOnly ? Qt::IBeamCursor : Qt::CrossCursor;
+        if (m_readOnly) shape = Qt::OpenHandCursor;
+        for (TextBox *t : std::as_const(m_boxes)) {
+            const QRectF r = t->sceneBoundingRect();
+            if (m_tools->tool != Tool::Type) break;
+            if (QRectF(r.left() - 6, r.top() - 16, r.width() + 12, 16).contains(s)) shape = Qt::SizeAllCursor;
+            else if (QRectF(r.right(), r.top(), 12, r.height()).contains(s)) shape = Qt::SizeHorCursor;
+        }
+        if (m_act == Act::None) viewport()->setCursor(shape);
+        return;
+    }
+    move(e->position(), 0.5);
+}
+
+void PageView::mouseReleaseEvent(QMouseEvent *e) {
+    if (e->source() != Qt::MouseEventNotSynthesized) return;
+    if (e->button() == Qt::RightButton) {
+        if (m_wheelOpen) {
+            const int i = wheelAt(e->position());
+            if (i >= 0) pickWheel(i);
+        }
+        return;
+    }
+    if (m_act == Act::TextPass) {
+        QGraphicsView::mouseReleaseEvent(e);
+        m_act = Act::None;
+        return;
+    }
+    release(e->position());
+}
+
+void PageView::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) QGraphicsView::mouseDoubleClickEvent(e);
+    else mousePressEvent(e);
+}
+
+// ---------------------------------------------------------------- one pointer: press, move, release
+
+void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton button, Qt::KeyboardModifiers mods) {
+    if (m_id.isEmpty()) return;
+    const QPointF s = toScene(vp);
+    const double z = zoom();
+    m_src = src;
+    m_start = m_last = s;
+    m_startVp = m_lastVp = vp;
+    m_act = Act::None;
+
+    if (m_wheelOpen) { // a tap on the open wheel picks, a tap outside closes
+        const int i = wheelAt(vp);
+        if (i >= 0) pickWheel(i);
+        else { m_wheelOpen = false; viewport()->update(); }
+        return;
+    }
+    if (src == Src::Pen && button == Qt::RightButton) { openWheel(vp); m_act = Act::Wheel; return; }
+    if (m_readOnly) { m_act = Act::Pan; return; }
+    if (src == Src::Finger && !m_tools->fingerDraws) { m_act = Act::Pan; return; }
+
+    // the ruler sits on top of everything
+    if (m_tools->ruler) {
+        const QPointF r = rulerTransform().inverted().map(s);
+        if (QLineF(r, QPointF(kRulerLen / 2, 0)).length() <= 18) { m_act = Act::TurnRuler; return; }
+        if (QRectF(-kRulerLen / 2, -kRulerH / 2 + 8, kRulerLen, kRulerH - 16).contains(r)) {
+            for (int i = 0; i < 4; ++i) {
+                if (QLineF(r, QPointF(-78 + i * 52, 0)).length() > 18) continue;
+                if (i == 0) m_rulerAngle -= 15;
+                else if (i == 1) m_rulerAngle += 15;
+                else if (i == 2) m_rulerAngle = 0;
+                else { m_tools->ruler = false; emit toolPicked(); }
+                viewport()->update();
+                return;
+            }
+            m_act = Act::MoveRuler;
+            return;
+        }
+    }
+
+    Tool tool = m_tools->tool;
+    if (src == Src::PenEraser) tool = Tool::Eraser;
+    // the pen draws even while typing
+    if (src == Src::Pen && tool == Tool::Type && m_tools->penAlwaysDraws) tool = Tool::Pen;
+    if (src == Src::Finger && tool == Tool::Type) { m_act = Act::Pan; return; }
+
+    if (tool == Tool::Type) {
+        const double h = 12 / z;
+        // picture handles first
+        const int sel = imageIndex(m_selImage);
+        if (sel >= 0 && !m_data.images[sel].value("lock").toInt()) {
+            const QJsonObject &o = m_data.images[sel];
+            const QRectF r(o.value("x").toDouble(), o.value("y").toDouble(), o.value("w").toDouble(), o.value("h").toDouble());
+            QTransform t;
+            t.translate(r.center().x(), r.center().y());
+            t.rotate(o.value("r").toDouble());
+            const QPointF local = t.inverted().map(s);
+            const QPointF corners[4]{{-r.width() / 2, -r.height() / 2}, {r.width() / 2, -r.height() / 2},
+                                     {r.width() / 2, r.height() / 2}, {-r.width() / 2, r.height() / 2}};
+            if (QLineF(local, QPointF(0, -r.height() / 2 - 26 / z)).length() <= h) m_act = Act::TurnImage;
+            for (int i = 0; i < 4; ++i)
+                if (QLineF(local, corners[i]).length() <= h) { m_act = Act::SizeImage; m_corner = i; }
+            if (m_act != Act::None) {
+                pushUndo();
+                m_imageBefore = o;
+                updateBars();
+                return;
+            }
+        }
+        // a text box's grip (move) and right edge (width)
+        for (TextBox *t : std::as_const(m_boxes)) {
+            const QRectF r = t->sceneBoundingRect();
+            const bool grip = QRectF(r.left() - 6, r.top() - 16, r.width() + 12, 16).contains(s);
+            const bool edge = QRectF(r.right(), r.top(), 12, r.height()).contains(s);
+            if (!grip && !edge) continue;
+            pushUndo();
+            m_scene.clearFocus();
+            m_selImage.clear();
+            m_selBlock = t->id();
+            m_act = grip ? Act::MoveBlock : Act::SizeBlock;
+            updateBars();
+            viewport()->update();
+            return;
+        }
+        // inside a text box
+        for (TextBox *t : std::as_const(m_boxes)) {
+            if (!t->sceneBoundingRect().contains(s)) continue;
+            clearSelection();
+            QTextDocument *doc = t->document();
+            const QPointF local = t->mapFromScene(s);
+            const int pos = doc->documentLayout()->hitTest(local, Qt::ExactHit);
+            if (pos >= 0) {
+                QTextCursor c(doc);
+                c.setPosition(pos);
+                c.movePosition(QTextCursor::Right);
+                const QTextCharFormat cf = c.charFormat();
+                if (cf.hasProperty(rich::LinkPProp)) {
+                    emit linkActivated(cf.stringProperty(rich::LinkPProp), cf.stringProperty(rich::LinkBProp));
+                    return;
+                }
+                if (cf.hasProperty(rich::TodoProp)) {
+                    t->setFocus();
+                    c.setPosition(pos);
+                    c.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor);
+                    const bool on = cf.intProperty(rich::TodoProp) != 1;
+                    QTextCharFormat box = cf;
+                    box.setProperty(rich::TodoProp, on ? 1 : 0);
+                    box.setForeground(on ? textStyle().accent : textStyle().mute);
+                    c.insertText(QString(QChar(on ? 0x2611 : 0x2610)), box);
+                    return;
+                }
+                if (!cf.anchorHref().isEmpty() && (mods & Qt::ControlModifier)) {
+                    QDesktopServices::openUrl(QUrl(cf.anchorHref()));
+                    return;
+                }
+            }
+            m_act = Act::TextPass;
+            return;
+        }
+        if (m_title && m_title->sceneBoundingRect().contains(s)) { m_act = Act::TextPass; return; }
+        // pictures, topmost first
+        for (int i = int(m_data.images.size()) - 1; i >= 0; --i) {
+            const QJsonObject &o = m_data.images[i];
+            if (!imageRect(o).contains(s)) continue;
+            clearSelection();
+            m_scene.clearFocus();
+            m_selImage = o.value("id").toString();
+            if (!o.value("lock").toInt()) {
+                pushUndo();
+                m_imageBefore = o;
+                m_act = Act::MoveImage;
+            }
+            updateBars();
+            viewport()->update();
+            return;
+        }
+        // an existing lasso selection can be dragged
+        if (selectionRect().contains(s)) { m_act = Act::MoveSel; pushUndo(); updateBars(); return; }
+        m_scene.clearFocus();
+        clearSelection();
+        m_act = Act::Marquee;
+        m_marquee = QRectF(s, s);
+        return;
+    }
+
+    m_scene.clearFocus();
+    if (tool == Tool::Lasso) {
+        if (selectionRect().contains(s)) { pushUndo(); m_act = Act::MoveSel; updateBars(); return; }
+        clearSelection();
+        m_act = Act::Lasso;
+        m_path = QPolygonF{s};
+        return;
+    }
+    clearSelection();
+    if (tool == Tool::Eraser) {
+        m_act = Act::Erase;
+        m_erasedSomething = false;
+        eraseAt(s);
+        viewport()->update();
+        return;
+    }
+    if (tool == Tool::Shape) {
+        m_act = Act::Shape;
+        m_shape.clear();
+        return;
+    }
+    startInk(s, pressure, src);
+}
+
+void PageView::startInk(QPointF s, double pressure, Src src) {
+    const Pen pen = heldPen(*m_tools);
+    m_live = Stroke::make(pen.highlighter, pen.color, pen.width);
+    m_live.noPressure = src != Src::Pen;
+    m_live.add(s.x(), s.y(), m_live.noPressure ? 0.5 : pressure);
+    m_path = QPolygonF{s};
+    m_straightened = false;
+    m_hasLive = true;
+    m_act = Act::Draw;
+    // near the ruler's edge: a straight line along it
+    if (m_tools->ruler) {
+        const QTransform t = rulerTransform();
+        const double y = t.inverted().map(s).y(), x = t.inverted().map(s).x();
+        const double half = kRulerH / 2;
+        if (std::abs(x) <= kRulerLen / 2 + 20 && std::abs(y) > half - 6 && std::abs(y) < half + 22) {
+            const double edge = y < 0 ? -half - pen.width / 2 : half + pen.width / 2;
+            const QPointF p = t.map(QPointF(x, edge));
+            m_live.p = {p.x(), p.y(), 0.5};
+            m_live.straight = true;
+            m_path = QPolygonF{p};
+            m_straightened = true;
+        }
+    }
+    m_holdTimer.start();
+    viewport()->update();
+}
+
+void PageView::move(QPointF vp, double pressure) {
+    if (m_act == Act::Wheel || (m_wheelOpen && m_act == Act::None)) {
+        const int i = wheelAt(vp);
+        if (i != m_wheelHover) { m_wheelHover = i; viewport()->update(); }
+        return;
+    }
+    if (m_act == Act::None) return;
+    const QPointF s = toScene(vp);
+    const double z = zoom();
+    const QPointF d = s - m_last;
+    switch (m_act) {
+    case Act::Pan:
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() - int(std::round(vp.x() - m_lastVp.x())));
+        verticalScrollBar()->setValue(verticalScrollBar()->value() - int(std::round(vp.y() - m_lastVp.y())));
+        break;
+    case Act::Draw: {
+        const QPointF prev = m_path.last();
+        const double moved = QLineF(prev, s).length();
+        if (moved < 0.6 / z) break;
+        if (QLineF(prev, s).length() > 1.2 && !m_straightened) m_holdTimer.start();
+        if (m_straightened) {
+            QPointF end = s;
+            const QPointF a = m_live.pt(0);
+            if (m_tools->ruler) { // stay on the ruler's edge
+                const QTransform t = rulerTransform();
+                const QPointF la = t.inverted().map(a);
+                if (std::abs(std::abs(la.y()) - kRulerH / 2) < m_live.w) end = t.map(QPointF(t.inverted().map(s).x(), la.y()));
+            }
+            m_live.p = {a.x(), a.y(), 0.5, end.x(), end.y(), 0.5};
+            m_path << s;
+        } else {
+            m_live.add(s.x(), s.y(), m_live.noPressure ? 0.5 : pressure);
+            m_path << s;
+        }
+        viewport()->update();
+        break;
+    }
+    case Act::Erase:
+        // erase along the whole way, not only where the pen reported
+        for (int i = 1, n = std::max(1, int(QLineF(m_last, s).length() * z / 6)); i <= n; ++i)
+            eraseAt(m_last + d * (double(i) / n));
+        viewport()->update();
+        break;
+    case Act::Shape:
+        m_shape = shapes::make(m_tools->shape, m_start, s, heldPen(*m_tools).width);
+        viewport()->update();
+        break;
+    case Act::Lasso:
+        m_path << s;
+        viewport()->update();
+        break;
+    case Act::Marquee:
+        m_marquee = QRectF(m_start, s).normalized();
+        viewport()->update();
+        break;
+    case Act::MoveSel:
+        m_selOffset += d;
+        for (const QString &id : std::as_const(m_selBlocks))
+            if (TextBox *t = m_boxes.value(id)) t->moveBy(d.x(), d.y());
+        for (int i = 0; i < m_data.images.size(); ++i) {
+            if (!m_selImages.contains(m_data.images[i].value("id").toString())) continue;
+            QJsonObject &o = m_data.images[i];
+            o.insert("x", o.value("x").toDouble() + d.x());
+            o.insert("y", o.value("y").toDouble() + d.y());
+        }
+        if (!m_selImages.isEmpty()) placeImages();
+        viewport()->update();
+        break;
+    case Act::MoveImage:
+    case Act::SizeImage:
+    case Act::TurnImage: {
+        const int i = imageIndex(m_selImage);
+        if (i < 0) break;
+        const QJsonObject &b = m_imageBefore;
+        const QRectF r(b.value("x").toDouble(), b.value("y").toDouble(), b.value("w").toDouble(), b.value("h").toDouble());
+        QJsonObject o = m_data.images[i];
+        if (m_act == Act::MoveImage) {
+            o.insert("x", std::round(std::max(0.0, r.x() + s.x() - m_start.x())));
+            o.insert("y", std::round(std::max(0.0, r.y() + s.y() - m_start.y())));
+        } else if (m_act == Act::TurnImage) {
+            const QPointF v = s - r.center();
+            double a = std::fmod(std::atan2(v.x(), -v.y()) * 180 / M_PI + 360, 360);
+            const double snap = std::round(a / 15) * 15;
+            if (std::abs(a - snap) < 4) a = std::fmod(snap, 360);
+            o.insert("r", std::round(a * 10) / 10);
+        } else {
+            // the opposite corner stays where it is, the shape is kept
+            const double sx = m_corner == 1 || m_corner == 2 ? 1 : -1, sy = m_corner >= 2 ? 1 : -1;
+            QTransform rot;
+            rot.rotate(b.value("r").toDouble());
+            const QPointF anchor = r.center() + rot.map(QPointF(-sx * r.width() / 2, -sy * r.height() / 2));
+            const QPointF diag = rot.map(QPointF(sx * r.width(), sy * r.height()));
+            const double len2 = QPointF::dotProduct(diag, diag);
+            const double k = std::max(24 / std::max(1.0, r.width()), QPointF::dotProduct(s - anchor, diag) / std::max(1.0, len2));
+            const QPointF centre = anchor + diag * k / 2;
+            o.insert("w", std::round(r.width() * k));
+            o.insert("h", std::round(r.height() * k));
+            o.insert("x", std::round(centre.x() - r.width() * k / 2));
+            o.insert("y", std::round(centre.y() - r.height() * k / 2));
+        }
+        m_data.images[i] = o;
+        placeImages();
+        viewport()->update();
+        break;
+    }
+    case Act::MoveBlock:
+    case Act::SizeBlock:
+        if (TextBox *t = m_boxes.value(m_selBlock)) {
+            if (m_act == Act::MoveBlock) t->setPos(std::max(0.0, t->x() + d.x()), std::max(0.0, t->y() + d.y()));
+            else t->setTextWidth(std::max(60.0, s.x() - t->x()));
+            viewport()->update();
+        }
+        break;
+    case Act::MoveRuler:
+        m_rulerPos += d;
+        viewport()->update();
+        break;
+    case Act::TurnRuler: {
+        const QPointF v = s - m_rulerPos;
+        double a = std::atan2(v.y(), v.x()) * 180 / M_PI;
+        const double snap = std::round(a / 15) * 15;
+        if (std::abs(a - snap) < 3) a = snap;
+        m_rulerAngle = a;
+        viewport()->update();
+        break;
+    }
+    default:
+        break;
+    }
+    m_last = s;
+    m_lastVp = vp;
+}
+
+void PageView::release(QPointF vp) {
+    m_holdTimer.stop();
+    const QPointF s = toScene(vp);
+    const Act act = std::exchange(m_act, Act::None);
+    unsetCursor();
+    switch (act) {
+    case Act::Wheel: {
+        const int i = wheelAt(vp);
+        if (i >= 0) pickWheel(i); // otherwise it stays open for a tap
+        break;
+    }
+    case Act::Draw:
+        m_act = act;
+        finishInk();
+        m_act = Act::None;
+        break;
+    case Act::Erase:
+        if (m_erasedSomething) markDirty();
+        break;
+    case Act::Shape: {
+        if (QLineF(m_start, s).length() > 4) {
+            const Pen pen = heldPen(*m_tools);
+            pushUndo();
+            for (const QPolygonF &line : std::as_const(m_shape)) {
+                Stroke st = Stroke::make(false, pen.highlighter ? "auto" : pen.color, pen.highlighter ? 3.5 : pen.width);
+                st.noPressure = true;
+                st.straight = line.size() == 2;
+                for (const QPointF &p : line) st.add(p.x(), p.y(), 0.5);
+                st.updateBox();
+                m_data.strokes << st;
+                inkChanged(st.box);
+            }
+            markDirty();
+        }
+        m_shape.clear();
+        break;
+    }
+    case Act::Lasso:
+        finishLasso();
+        break;
+    case Act::Marquee:
+        if (m_marquee.width() < 4 / zoom() && m_marquee.height() < 4 / zoom()) {
+            // a plain click on empty paper starts a text box there, sitting on the lines
+            const rich::Style st = textStyle();
+            double y = s.y() - st.lineHeight / 2;
+            if (ruleKind(m_paper.value("rule").toString()) == "lines") y = std::round(y / st.lineHeight) * st.lineHeight;
+            if (!m_pdfPage || std::any_of(m_pdfRects.begin(), m_pdfRects.end(), [&](const PdfRect &r) { return r.rect.contains(s); }))
+                insertHtml({}, QPointF(std::max(0.0, s.x() - 2), std::max(0.0, y)), 460);
+        } else {
+            selectInside(QPolygonF(m_marquee), true);
+        }
+        m_marquee = {};
+        break;
+    case Act::MoveSel: {
+        const QPointF off = std::exchange(m_selOffset, {});
+        for (int i : std::as_const(m_selStrokes)) m_data.strokes[i].translate(off.x(), off.y());
+        for (const QString &id : std::as_const(m_selBlocks)) {
+            const int i = blockIndex(id);
+            if (i < 0 || !m_boxes.contains(id)) continue;
+            m_data.blocks[i].insert("x", std::round(m_boxes.value(id)->x()));
+            m_data.blocks[i].insert("y", std::round(m_boxes.value(id)->y()));
+        }
+        if (off.isNull() && !m_undo.isEmpty()) m_undo.removeLast();
+        else markDirty();
+        inkChanged();
+        break;
+    }
+    case Act::MoveImage:
+    case Act::SizeImage:
+    case Act::TurnImage: {
+        const int i = imageIndex(m_selImage);
+        if (i >= 0 && m_data.images[i] == m_imageBefore) { if (!m_undo.isEmpty()) m_undo.removeLast(); }
+        else markDirty();
+        break;
+    }
+    case Act::MoveBlock:
+    case Act::SizeBlock: {
+        const int i = blockIndex(m_selBlock);
+        TextBox *t = m_boxes.value(m_selBlock);
+        if (i >= 0 && t) {
+            const QJsonObject before = m_data.blocks[i];
+            m_data.blocks[i].insert("x", std::round(t->x()));
+            m_data.blocks[i].insert("y", std::round(t->y()));
+            m_data.blocks[i].insert("w", std::round(t->textWidth()));
+            if (before == m_data.blocks[i] && !m_undo.isEmpty()) m_undo.removeLast();
+            else markDirty();
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    updateBars();
+    viewport()->update();
+    emit stateChanged();
+}
+
+// ---------------------------------------------------------------- ink
+
+void PageView::onHold() {
+    if (m_act != Act::Draw) return;
+    const double len = shapes::length(m_path);
+    if (len < 4) { // held still from the start: the tool wheel
+        m_hasLive = false;
+        openWheel(m_lastVp);
+        m_act = Act::Wheel;
+    } else if (len >= 28 && !m_straightened) { // held still at the end: straighten
+        const QPointF a = m_live.pt(0), b = m_live.pt(m_live.count() - 1);
+        if (QLineF(a, b).length() < len * 0.6) return;
+        m_live.p = {a.x(), a.y(), 0.5, b.x(), b.y(), 0.5};
+        m_live.straight = true;
+        m_straightened = true;
+    }
+    viewport()->update();
+}
+
+void PageView::finishInk() {
+    if (!m_hasLive) return;
+    m_hasLive = false;
+    Stroke s = m_live;
+    // a quick scribble over writing erases it
+    if (m_tools->scribbleErase && !s.hl && !s.straight && shapes::isScribble(m_path)) {
+        const QRectF b = m_path.boundingRect().adjusted(-4, -4, 4, 4);
+        QList<int> hit;
+        for (int i = 0; i < m_data.strokes.size(); ++i) {
+            const Stroke &o = m_data.strokes[i];
+            if (!o.box.intersects(b)) continue;
+            int inside = 0;
+            for (int k = 0; k < o.count(); ++k) inside += b.contains(o.pt(k));
+            if (inside >= 0.4 * o.count()) hit << i;
+        }
+        if (!hit.isEmpty()) {
+            pushUndo();
+            for (auto i = hit.crbegin(); i != hit.crend(); ++i) m_data.strokes.removeAt(*i);
+            inkChanged();
+            markDirty();
+            viewport()->update();
+            return;
+        }
+    }
+    s.updateBox();
+    pushUndo();
+    m_data.strokes << s;
+    inkChanged(s.box);
+    markDirty();
+    if (s.box.right() > m_board.width() || s.box.bottom() > m_board.height()) {
+        layoutBoard();
+        inkChanged();
+    }
+}
+
+void PageView::cancelInk() {
+    m_holdTimer.stop();
+    m_hasLive = false;
+    m_shape.clear();
+    m_path.clear();
+    if (m_act == Act::Draw || m_act == Act::Shape || m_act == Act::Lasso || m_act == Act::Marquee) m_act = Act::None;
+    m_marquee = {};
+    viewport()->update();
+}
+
+void PageView::eraseAt(QPointF s) {
+    const bool part = m_tools->eraser == "part";
+    const double r = (part ? 10 : 6) / zoom() + (m_src == Src::Finger ? 6 / zoom() : 0);
+    for (int i = int(m_data.strokes.size()) - 1; i >= 0; --i) {
+        if (!m_data.strokes[i].box.adjusted(-r, -r, r, r).contains(s)) continue;
+        QList<Stroke> parts;
+        const bool hit = part ? m_data.strokes[i].split(s, r, &parts) : m_data.strokes[i].near(s, r);
+        if (!hit) continue;
+        if (!m_erasedSomething) { pushUndo(); m_erasedSomething = true; }
+        const QRectF box = m_data.strokes[i].box;
+        m_data.strokes.removeAt(i);
+        for (int k = 0; k < parts.size(); ++k) m_data.strokes.insert(i + k, parts[k]);
+        inkChanged(box);
+    }
+}
+
+// ---------------------------------------------------------------- selection
+
+void PageView::finishLasso() {
+    if (m_path.size() >= 4) selectInside(m_path, false);
+    m_path.clear();
+}
+
+void PageView::selectInside(const QPolygonF &poly, bool rect) {
+    clearSelection();
+    const QRectF bounds = poly.boundingRect();
+    auto inside = [&](const QPointF &p) { return rect ? bounds.contains(p) : poly.containsPoint(p, Qt::OddEvenFill); };
+    for (int i = 0; i < m_data.strokes.size(); ++i) {
+        const Stroke &s = m_data.strokes[i];
+        if (!s.box.intersects(bounds)) continue;
+        int n = 0;
+        for (int k = 0; k < s.count(); ++k) n += inside(s.pt(k));
+        if (n * 2 >= s.count()) m_selStrokes.insert(i);
+    }
+    for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it)
+        if (inside(it.value()->sceneBoundingRect().center())) m_selBlocks.insert(it.key());
+    for (const QJsonObject &o : std::as_const(m_data.images))
+        if (!o.value("lock").toInt() && inside(imageRect(o).center())) m_selImages.insert(o.value("id").toString());
+    if (!m_selStrokes.isEmpty()) inkChanged();
+    updateBars();
+    viewport()->update();
+}
+
+void PageView::clearSelection() {
+    const bool ink = !m_selStrokes.isEmpty();
+    m_selStrokes.clear();
+    m_selBlocks.clear();
+    m_selImages.clear();
+    m_selImage.clear();
+    m_selBlock.clear();
+    m_selOffset = {};
+    if (ink) inkChanged();
+    if (m_selBar) updateBars();
+    viewport()->update();
+}
+
+QRectF PageView::selectionRect() const {
+    QRectF r;
+    for (int i : m_selStrokes)
+        if (i < m_data.strokes.size()) r |= m_data.strokes[i].box.translated(m_selOffset);
+    for (const QString &id : m_selBlocks)
+        if (const TextBox *t = m_boxes.value(id)) r |= t->sceneBoundingRect();
+    for (const QJsonObject &o : m_data.images)
+        if (m_selImages.contains(o.value("id").toString())) r |= imageRect(o);
+    return r;
+}
+
+void PageView::copySelection() {
+    commitTexts();
+    QJsonArray strokes, blocks, images;
+    for (int i : std::as_const(m_selStrokes)) strokes << m_data.strokes[i].toJson();
+    for (const QJsonObject &b : std::as_const(m_data.blocks))
+        if (m_selBlocks.contains(b.value("id").toString()) || m_selBlock == b.value("id").toString()) blocks << b;
+    for (const QJsonObject &o : std::as_const(m_data.images))
+        if (m_selImages.contains(o.value("id").toString()) || m_selImage == o.value("id").toString()) images << o;
+    if (strokes.isEmpty() && blocks.isEmpty() && images.isEmpty()) return;
+    auto *m = new QMimeData;
+    m->setData("application/x-shadownote",
+               QJsonDocument(QJsonObject{{"strokes", strokes}, {"blocks", blocks}, {"images", images}}).toJson(QJsonDocument::Compact));
+    QApplication::clipboard()->setMimeData(m);
+}
+
+void PageView::duplicateSelection() {
+    const QMimeData *old = QApplication::clipboard()->mimeData();
+    const QString text = old ? old->text() : QString();
+    copySelection();
+    paste();
+    if (!text.isEmpty()) QApplication::clipboard()->setText(text);
+}
+
+void PageView::deleteSelection() {
+    if (m_readOnly) return;
+    QSet<QString> blocks = m_selBlocks, images = m_selImages;
+    if (!m_selBlock.isEmpty()) blocks.insert(m_selBlock);
+    const int si = imageIndex(m_selImage);
+    if (si >= 0 && !m_data.images[si].value("lock").toInt()) images.insert(m_selImage);
+    if (m_selStrokes.isEmpty() && blocks.isEmpty() && images.isEmpty()) return;
+    pushUndo();
+    QList<int> strokes(m_selStrokes.begin(), m_selStrokes.end());
+    std::sort(strokes.begin(), strokes.end(), std::greater<int>());
+    for (int i : strokes) m_data.strokes.removeAt(i);
+    m_data.blocks.removeIf([&](const QJsonObject &o) { return blocks.contains(o.value("id").toString()); });
+    m_data.images.removeIf([&](const QJsonObject &o) { return images.contains(o.value("id").toString()); });
+    m_selStrokes.clear();
+    markDirty();
+    rebuild();
+    emit toast("Deleted — Undo brings it back");
+}
+
+// The selection (or the whole page's ink) kept as one of the owner's templates, in the "tpl-lib" page.
+void PageView::newTemplateFromPage() {
+    QList<Stroke> strokes;
+    for (int i : std::as_const(m_selStrokes)) strokes << m_data.strokes[i];
+    if (strokes.isEmpty()) {
+        emit toast("Select the writing with the lasso first, then press Template");
+        return;
+    }
+    QRectF box;
+    for (const Stroke &s : std::as_const(strokes)) box |= s.box;
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "New template", "Name", QLineEdit::Normal, "My template", &ok);
+    if (!ok) return;
+    const int w = int(std::ceil(box.width())), h = int(std::ceil(box.height()));
+    QString svg = QString("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%1\" height=\"%2\" viewBox=\"0 0 %1 %2\">").arg(w).arg(h);
+    for (const Stroke &s : std::as_const(strokes)) {
+        QString d;
+        for (int i = 0; i < s.count(); ++i)
+            d += QString("%1%2,%3").arg(i ? "L" : "M").arg(s.pt(i).x() - box.left(), 0, 'f', 1).arg(s.pt(i).y() - box.top(), 0, 'f', 1);
+        if (s.count() == 1) d += "h0.1";
+        svg += QString("<path d=\"%1\" fill=\"none\" stroke=\"%2\" stroke-width=\"%3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"%4/>")
+                   .arg(d, s.color == "auto" ? QString("#e9e9ec") : s.color)
+                   .arg(s.w)
+                   .arg(s.hl ? " stroke-opacity=\"0.38\"" : "");
+    }
+    svg += "</svg>";
+    QJsonObject lib = m_lib->doc("tpl-lib");
+    if (lib.isEmpty()) lib = {{"id", "tpl-lib"}, {"images", QJsonArray()}};
+    QJsonArray images = lib.value("images").toArray();
+    images << QJsonObject{{"id", newId()}, {"name", name.left(80)}, {"tpl", 1}, {"w", w}, {"h", h}, {"x", 0}, {"y", 0},
+                          {"src", "data:image/svg+xml;base64," + QString::fromLatin1(svg.toUtf8().toBase64())}};
+    lib.insert("images", images);
+    m_lib->saveLocal(Kind::Doc, lib);
+    emit toast("Saved to My templates");
+}
+
+// ---------------------------------------------------------------- keys, wheel, drop
+
+void PageView::wheelEvent(QWheelEvent *e) {
+    if (e->modifiers() & Qt::ControlModifier) {
+        setZoom(zoom() * std::pow(1.0015, e->angleDelta().y()), e->position().toPoint());
+        e->accept();
+        return;
+    }
+    if (m_tools->ruler && rulerTransform().inverted().map(toScene(e->position())).y() < kRulerH / 2
+        && QRectF(-kRulerLen / 2, -kRulerH / 2, kRulerLen, kRulerH).contains(rulerTransform().inverted().map(toScene(e->position())))) {
+        m_rulerAngle += e->angleDelta().y() / 120.0 * 2;
+        viewport()->update();
+        e->accept();
+        return;
+    }
+    if (e->modifiers() & Qt::ShiftModifier) {
+        horizontalScrollBar()->setValue(horizontalScrollBar()->value() - e->angleDelta().y());
+        e->accept();
+        return;
+    }
+    QGraphicsView::wheelEvent(e);
+}
+
+void PageView::keyPressEvent(QKeyEvent *e) {
+    // Right Ctrl + Shift: right to left.  Left Ctrl + Shift: left to right (as in Windows).
+    if (e->key() == Qt::Key_Control) {
+        m_ctrlSide = e->nativeScanCode() == 0x11D || e->nativeScanCode() == 105 ? "rtl" : "ltr";
+        m_dirChord = e->modifiers() & Qt::ShiftModifier;
+    } else if (e->key() == Qt::Key_Shift) {
+        m_dirChord = e->modifiers() & Qt::ControlModifier;
+    } else {
+        m_dirChord = false;
+    }
+    auto *focus = m_scene.focusItem();
+    if (focus) { QGraphicsView::keyPressEvent(e); return; }
+    if (e->matches(QKeySequence::Undo)) undo();
+    else if (e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
+    else if (e->matches(QKeySequence::Copy)) copySelection();
+    else if (e->matches(QKeySequence::Paste)) paste();
+    else if (e->key() == Qt::Key_D && e->modifiers() == Qt::ControlModifier) duplicateSelection();
+    else if (e->matches(QKeySequence::SelectAll)) selectInside(QPolygonF(QRectF(QPointF(0, 0), m_board)), true);
+    else if (e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) deleteSelection();
+    else if (e->key() == Qt::Key_Escape) {
+        if (m_wheelOpen) m_wheelOpen = false;
+        else if (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty() || !m_selImage.isEmpty() || !m_selBlock.isEmpty())
+            clearSelection();
+        else { m_tools->tool = Tool::Type; emit toolPicked(); }
+        viewport()->update();
+    } else {
+        QGraphicsView::keyPressEvent(e);
+    }
+}
+
+void PageView::keyReleaseEvent(QKeyEvent *e) {
+    if (m_dirChord && (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift) && m_scene.focusItem()) {
+        m_dirChord = false;
+        formatText("dir", m_ctrlSide);
+    }
+    QGraphicsView::keyReleaseEvent(e);
+}
+
+void PageView::contextMenuEvent(QContextMenuEvent *e) {
+    if (m_id.isEmpty() || m_readOnly || m_tools->tool != Tool::Type) { e->accept(); return; }
+    QMenu m(this);
+    const bool inText = m_scene.focusItem() && m_lastBox;
+    if (inText) {
+        auto copy = [this](bool cut) {
+            QTextCursor c = textCursorNow();
+            if (!c.hasSelection()) return;
+            auto *md = new QMimeData;
+            md->setText(c.selection().toPlainText());
+            md->setHtml(c.selection().toHtml());
+            QApplication::clipboard()->setMimeData(md);
+            if (cut) c.removeSelectedText();
+        };
+        m.addAction("Cut", this, [copy] { copy(true); });
+        m.addAction("Copy", this, [copy] { copy(false); });
+    }
+    m.addAction("Paste", this, [this] { paste(); });
+    m.addSeparator();
+    if (inText) {
+        m.addAction("Copy link to this line", this, [this] { copyLineLink(); });
+        if (textCursorNow().currentTable()) {
+            m.addAction("Insert row below", this, [this] { formatText("row+"); });
+            m.addAction("Insert column", this, [this] { formatText("col+"); });
+            m.addAction("Delete row", this, [this] { formatText("row-"); });
+            m.addAction("Delete column", this, [this] { formatText("col-"); });
+        }
+    }
+    m.addAction("Copy page link", this, [this] { copyPageLink(); });
+    m.addAction("Paste link", this, [this] { pasteLink(); });
+    if (!m_data.pdfs.isEmpty() && !m_pdfPage) m.addAction("Remove the PDF from this page", this, [this] { removePdfs(); });
+    m.exec(e->globalPos());
+}
+
+void PageView::dragEnterEvent(QDragEnterEvent *e) {
+    if (e->mimeData()->hasUrls() || e->mimeData()->hasImage()) e->acceptProposedAction();
+    else QGraphicsView::dragEnterEvent(e);
+}
+
+void PageView::dragMoveEvent(QDragMoveEvent *e) {
+    if (e->mimeData()->hasUrls() || e->mimeData()->hasImage()) e->acceptProposedAction();
+    else QGraphicsView::dragMoveEvent(e);
+}
+
+void PageView::dropEvent(QDropEvent *e) {
+    if (e->mimeData()->hasUrls()) {
+        for (const QUrl &u : e->mimeData()->urls()) {
+            const QString path = u.toLocalFile();
+            if (path.endsWith(".pdf", Qt::CaseInsensitive)) {
+                // the window owns the library of files
+                emit linkActivated("pdf:" + path, {});
+            } else {
+                const QImage img(path);
+                if (!img.isNull()) insertImage(img, toScene(e->position()));
+            }
+        }
+        e->acceptProposedAction();
+    } else if (e->mimeData()->hasImage()) {
+        insertImage(qvariant_cast<QImage>(e->mimeData()->imageData()), toScene(e->position()));
+        e->acceptProposedAction();
+    } else {
+        QGraphicsView::dropEvent(e);
+    }
+}
+
+// ---------------------------------------------------------------- overlay: selection, live ink, ruler, wheel
+
+void PageView::drawForeground(QPainter *g, const QRectF &) {
+    if (m_id.isEmpty()) return;
+    const double z = zoom();
+    const QColor acc = Theme::get().accent();
+    g->save();
+    g->setRenderHint(QPainter::Antialiasing);
+
+    if (m_hasLive) {
+        g->save();
+        if (m_live.hl) g->setOpacity(0.38);
+        Stroke s = m_live;
+        paintStroke(*g, s, inkColor());
+        g->restore();
+    }
+    for (const QPolygonF &line : std::as_const(m_shape)) {
+        g->setPen(QPen(acc, heldPen(*m_tools).width, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        g->setBrush(Qt::NoBrush);
+        g->drawPolyline(line);
+    }
+    // selected ink is drawn here while it is selected
+    for (int i : std::as_const(m_selStrokes)) {
+        if (i >= m_data.strokes.size()) continue;
+        g->save();
+        g->translate(m_selOffset);
+        if (m_data.strokes[i].hl) g->setOpacity(0.38);
+        paintStroke(*g, m_data.strokes[i], inkColor());
+        g->restore();
+    }
+    QPen dash(acc, 1.4, Qt::DashLine);
+    dash.setCosmetic(true);
+    QPen solid(acc, 1.6);
+    solid.setCosmetic(true);
+    g->setBrush(Qt::NoBrush);
+    if (m_act == Act::Lasso && m_path.size() > 1) { g->setPen(dash); g->drawPolyline(m_path); }
+    if (m_act == Act::Marquee) { g->setPen(dash); QColor f = acc; f.setAlpha(28); g->setBrush(f); g->drawRect(m_marquee); g->setBrush(Qt::NoBrush); }
+    if (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty()) {
+        g->setPen(dash);
+        g->drawRect(selectionRect().adjusted(-4, -4, 4, 4));
+    }
+    // text boxes: the grip above and the width handle
+    for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it) {
+        TextBox *t = it.value();
+        const bool focus = t->hasFocus(), picked = m_selBlock == it.key();
+        if (!focus && !picked) continue;
+        const QRectF r = t->sceneBoundingRect();
+        g->setPen(solid);
+        g->drawRoundedRect(r.adjusted(-4, -2, 4, 2), 4, 4);
+        QColor fill = picked ? acc : Theme::get().c(Theme::get().p().selb);
+        g->setPen(Qt::NoPen);
+        g->setBrush(fill);
+        g->drawRoundedRect(QRectF(r.left() - 4, r.top() - 15, r.width() + 8, 13), 4, 4);
+        g->setBrush(acc);
+        g->drawRoundedRect(QRectF(r.right() + 5, r.center().y() - 11, 4, 22), 2, 2);
+        g->setBrush(Qt::NoBrush);
+    }
+    const int si = imageIndex(m_selImage);
+    if (si >= 0) {
+        const QJsonObject &o = m_data.images[si];
+        const QRectF r(o.value("x").toDouble(), o.value("y").toDouble(), o.value("w").toDouble(), o.value("h").toDouble());
+        g->save();
+        g->translate(r.center());
+        g->rotate(o.value("r").toDouble());
+        const QRectF l(-r.width() / 2, -r.height() / 2, r.width(), r.height());
+        g->setPen(solid);
+        g->drawRect(l);
+        if (!o.value("lock").toInt()) {
+            g->drawLine(QLineF(0, l.top(), 0, l.top() - 26 / z));
+            g->setBrush(Qt::white);
+            for (const QPointF &p : {l.topLeft(), l.topRight(), l.bottomRight(), l.bottomLeft(), QPointF(0, l.top() - 26 / z)})
+                g->drawEllipse(p, 6 / z, 6 / z);
+        }
+        g->restore();
+    }
+    if (!m_flash.isNull()) {
+        QColor f = acc;
+        f.setAlpha(70);
+        g->setPen(Qt::NoPen);
+        g->setBrush(f);
+        g->drawRoundedRect(m_flash, 6, 6);
+    }
+    if (m_act == Act::Erase) {
+        const double r = (m_tools->eraser == "part" ? 10 : 6) / z;
+        g->setPen(solid);
+        g->setBrush(Qt::NoBrush);
+        g->drawEllipse(m_last, r, r);
+    }
+    if (m_tools->ruler) paintRuler(*g);
+    if (m_wheelOpen) paintWheel(*g);
+    g->restore();
+}
+
+QTransform PageView::rulerTransform() const {
+    QTransform t;
+    t.translate(m_rulerPos.x(), m_rulerPos.y());
+    t.rotate(m_rulerAngle);
+    return t;
+}
+
+void PageView::paintRuler(QPainter &g) {
+    // never lost off screen
+    const QRectF seen = mapToScene(viewport()->rect()).boundingRect();
+    if (!m_rulerPlaced || !seen.adjusted(-200, -200, 200, 200).contains(m_rulerPos)) {
+        m_rulerPos = seen.center();
+        m_rulerPlaced = true;
+    }
+    g.save();
+    g.setTransform(rulerTransform(), true);
+    const QRectF r(-kRulerLen / 2, -kRulerH / 2, kRulerLen, kRulerH);
+    QColor fill = Theme::get().c(Theme::get().p().selb);
+    fill.setAlpha(225);
+    const QColor ink = Theme::get().c(Theme::get().p().ink);
+    g.setPen(QPen(ink, 1));
+    g.setBrush(fill);
+    g.drawRoundedRect(r, 6, 6);
+    for (int x = 0; x <= int(kRulerLen) - 20; x += 10) {
+        const double px = r.left() + 10 + x;
+        const double len = x % 50 == 0 ? 11 : 6;
+        g.drawLine(QLineF(px, r.top(), px, r.top() + len));
+        g.drawLine(QLineF(px, r.bottom(), px, r.bottom() - len));
+    }
+    const QStringList labels{"−15", "+15", "0°", "✕"};
+    QFont f = qApp->font();
+    f.setPixelSize(12);
+    g.setFont(f);
+    for (int i = 0; i < 4; ++i) {
+        const QRectF b(-78 + i * 52 - 17, -13, 34, 26);
+        g.setBrush(Theme::get().c(Theme::get().p().pane2));
+        g.drawRoundedRect(b, 8, 8);
+        g.drawText(b, Qt::AlignCenter, labels[i]);
+    }
+    g.setBrush(Theme::get().accent());
+    g.drawEllipse(QPointF(kRulerLen / 2, 0), 11, 11);
+    g.drawText(QRectF(-kRulerLen / 2 + 14, -10, 80, 20), Qt::AlignVCenter,
+               QString("%1°").arg(int(std::round(std::fmod(std::fmod(m_rulerAngle, 180) + 180, 180)))));
+    g.restore();
+}
+
+static constexpr double kWheelR = 74;
+
+void PageView::openWheel(QPointF vp) {
+    m_wheelOpen = true;
+    const double m = kWheelR + 26;
+    m_wheelPos = {std::clamp(vp.x(), m, std::max(m, viewport()->width() - m)),
+                  std::clamp(vp.y(), m, std::max(m, viewport()->height() - m))};
+    m_wheelHover = -1;
+    viewport()->update();
+}
+
+static int wheelCount() { return std::min(6, int(Theme::get().pens().size())) + 2; }
+
+static QPointF wheelSpot(const QPointF &centre, int i, int n) {
+    const double a = -M_PI / 2 + i * 2 * M_PI / n;
+    return centre + QPointF(std::cos(a), std::sin(a)) * kWheelR;
+}
+
+int PageView::wheelAt(QPointF vp) const {
+    const int n = wheelCount();
+    for (int i = 0; i < n; ++i)
+        if (QLineF(vp, wheelSpot(m_wheelPos, i, n)).length() <= 24) return i;
+    return -1;
+}
+
+void PageView::pickWheel(int i) {
+    const int pens = wheelCount() - 2;
+    if (i < pens) {
+        if (m_tools->tool != Tool::Shape) m_tools->tool = Tool::Pen;
+        m_tools->pen = i;
+    } else {
+        m_tools->tool = i == pens ? Tool::Eraser : Tool::Lasso;
+    }
+    m_wheelOpen = false;
+    viewport()->update();
+    emit toolPicked();
+}
+
+void PageView::paintWheel(QPainter &g) {
+    g.save();
+    g.resetTransform();
+    const Theme &th = Theme::get();
+    g.setPen(QPen(th.c(th.p().line), 1));
+    QColor bg = th.c(th.p().pane2);
+    bg.setAlpha(240);
+    g.setBrush(bg);
+    g.drawEllipse(m_wheelPos, kWheelR + 26, kWheelR + 26);
+    const auto pens = th.pens();
+    const int n = wheelCount();
+    for (int i = 0; i < n; ++i) {
+        const QPointF p = wheelSpot(m_wheelPos, i, n);
+        g.setPen(Qt::NoPen);
+        g.setBrush(i == m_wheelHover ? th.accent() : th.c(th.p().selb));
+        g.drawEllipse(p, 22, 22);
+        if (i < n - 2) {
+            const QColor c = pens[i].color == "auto" ? th.c(th.p().ink) : QColor(pens[i].color);
+            const double r = std::clamp(pens[i].width / (pens[i].highlighter ? 3.0 : 1.0), 4.0, 14.0);
+            g.setBrush(c);
+            if (pens[i].highlighter) g.drawRoundedRect(QRectF(p.x() - 13, p.y() - 6, 26, 12), 4, 4);
+            else g.drawEllipse(p, r, r);
+        } else {
+            const QIcon icon = th.icon(i == n - 2 ? "eraser" : "lasso");
+            icon.paint(&g, QRect(int(p.x()) - 12, int(p.y()) - 12, 24, 24));
+        }
+    }
+    g.restore();
+}
+
+} // namespace sn

@@ -1,0 +1,258 @@
+#include "theme.h"
+#include "core/library.h"
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QPainter>
+#include <QSvgRenderer>
+
+namespace sn {
+
+const QList<Palette> &palettes() {
+    //  id       name            bg        pane      pane2     rib       line      ink       mute      hov       selb      paper     desk
+    static const QList<Palette> p{
+        {"light", "Light", 0xffffff, 0xececef, 0xf5f5f7, 0xf6f6f8, 0xd6d6db, 0x1d1d1f, 0x6e6e73, 0xe4e4e8, 0xd9d9df, 0xffffff, 0xe2e2e6, false},
+        {"dark", "Dark", 0x050506, 0x0e0e10, 0x121214, 0x0b0b0d, 0x232326, 0xe9e9eb, 0x8e8e94, 0x1c1c1f, 0x262629, 0x101012, 0x050506, true},
+        {"black", "Black & grey", 0x000000, 0x1f1f21, 0x262628, 0x2c2c2e, 0x3a3a3c, 0xf2f2f2, 0x9d9da3, 0x38383b, 0x414145, 0x000000, 0x0c0c0d, true},
+        {"sepia", "Sepia", 0xf3ebd9, 0xe8dec6, 0xeee5cf, 0xf0e7d3, 0xd6c8a8, 0x3b3227, 0x7c6f5f, 0xe2d6bb, 0xd9cbab, 0xf7f0df, 0xe3d7bb, false},
+        {"mist", "Mist", 0xedf0f3, 0xe0e5ea, 0xe6eaee, 0xe9edf1, 0xcdd4dc, 0x27313b, 0x6a7581, 0xd8dee5, 0xcfd7df, 0xf2f4f6, 0xdbe1e7, false},
+        {"forest", "Forest", 0x121815, 0x19211d, 0x1d2621, 0x161d19, 0x2b3631, 0xdde5df, 0x8a9991, 0x242e29, 0x2d3933, 0x17201b, 0x0f1411, true},
+        {"night", "Night blue", 0x10151f, 0x161e2d, 0x1a2334, 0x141b28, 0x29344a, 0xdce3ee, 0x8590a6, 0x212b3f, 0x29354d, 0x141b28, 0x0c111a, true},
+    };
+    return p;
+}
+
+bool isLight(const QColor &c) { return 0.299 * c.redF() + 0.587 * c.greenF() + 0.114 * c.blueF() > 0.55; }
+
+Theme::Theme() : m_prefs(QSettings::IniFormat, QSettings::UserScope, "ShadowNote", "ShadowNote") {}
+
+Theme &Theme::get() {
+    static Theme t;
+    return t;
+}
+
+QString Theme::mode() const { return m_prefs.value("theme/mode", "dark").toString(); }
+
+const Palette &Theme::p() const {
+    const QString m = mode();
+    for (const Palette &x : palettes())
+        if (m == x.id) return x;
+    return palettes()[1];
+}
+
+QList<QPair<QString, QString>> Theme::accents() {
+    return {{"Gold", "#d4a72c"}, {"Lavender", "#a58cf0"}, {"Blue", "#4f8ff7"}, {"Teal", "#2fb5b5"},
+            {"Green", "#3fbf7f"}, {"Orange", "#f08c3a"}, {"Red", "#e5534b"}, {"Pink", "#e46fb4"}};
+}
+
+QColor Theme::accent() const { return QColor(m_prefs.value("theme/accent", "#d4a72c").toString()); }
+QColor Theme::onAccent() const { return isLight(accent()) ? QColor(0x14, 0x14, 0x16) : QColor(Qt::white); }
+void Theme::setMode(const QString &id) { m_prefs.setValue("theme/mode", id); emit changed(); }
+void Theme::setAccent(const QString &hex) { m_prefs.setValue("theme/accent", hex); emit changed(); }
+
+QString Theme::styleSheet() const {
+    const Palette &x = p();
+    auto h = [](QRgb v) { return QColor::fromRgb(v).name(); };
+    QString s = QStringLiteral(R"(
+QWidget { color: @ink; font-size: 13px; }
+QMainWindow, QDialog { background: @bg; }
+#topBar, #ribbon { background: @rib; }
+#topBar { border-bottom: 1px solid @line; }
+#ribbon { border-bottom: 1px solid @line; }
+#ribbon QScrollArea, #ribbon QScrollArea > QWidget > QWidget { background: @rib; border: 0; }
+#bags { background: @pane; border: 0; border-right: 1px solid @line; }
+#books { background: @pane2; border: 0; border-right: 1px solid @line; }
+#sections { background: @pane; border: 0; border-right: 1px solid @line; }
+#paneHead { color: @mute; font-weight: 600; padding: 8px 10px 4px 10px; }
+QTreeWidget { outline: 0; show-decoration-selected: 0; selection-background-color: transparent; selection-color: @ink; }
+QTreeWidget::item { min-height: 30px; border-radius: 6px; padding: 1px 2px; }
+QTreeWidget::item:hover { background: @hov; }
+QTreeWidget::item:selected { background: @selb; color: @ink; }
+QTreeWidget::branch, QTreeWidget::branch:selected, QTreeWidget::branch:hover { background: transparent; }
+QToolButton, QPushButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; }
+QToolButton:hover, QPushButton:hover { background: @hov; }
+QToolButton:checked, QPushButton:checked { background: @selb; border-color: @line; }
+QToolButton:pressed, QPushButton:pressed { background: @selb; }
+QToolButton:disabled, QPushButton:disabled { color: @mute; }
+QToolButton::menu-indicator { image: none; }
+QPushButton#primary { background: @acc; color: @onacc; font-weight: 600; padding: 7px 16px; }
+QPushButton#flat { border-color: @line; padding: 6px 12px; }
+QTabBar { background: transparent; }
+QTabBar::tab { background: transparent; color: @mute; padding: 9px 16px; border: 0; border-bottom: 2px solid transparent; }
+QTabBar::tab:selected { color: @ink; border-bottom: 2px solid @acc; font-weight: 600; }
+QMenu { background: @pane2; border: 1px solid @line; border-radius: 8px; padding: 5px; }
+QMenu::item { padding: 6px 26px 6px 22px; border-radius: 5px; }
+QMenu::item:selected { background: @hov; }
+QMenu::item:disabled { color: @mute; }
+QMenu::separator { height: 1px; background: @line; margin: 4px 8px; }
+QLineEdit, QSpinBox, QComboBox { background: @bg; border: 1px solid @line; border-radius: 6px; padding: 5px 8px; selection-background-color: @acc; selection-color: @onacc; }
+QComboBox QAbstractItemView { background: @pane2; border: 1px solid @line; selection-background-color: @selb; selection-color: @ink; }
+QListWidget { background: @pane; border: 1px solid @line; border-radius: 8px; outline: 0; }
+QListWidget::item { border-radius: 6px; padding: 5px; }
+QListWidget::item:hover { background: @hov; }
+QListWidget::item:selected { background: @selb; color: @ink; }
+QToolTip { background: @pane2; color: @ink; border: 1px solid @line; padding: 4px 7px; }
+QScrollBar:vertical { background: transparent; width: 11px; margin: 0; }
+QScrollBar:horizontal { background: transparent; height: 11px; margin: 0; }
+QScrollBar::handle { background: @line; border-radius: 4px; margin: 2px; min-height: 30px; min-width: 30px; }
+QScrollBar::handle:hover { background: @mute; }
+QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+QSplitter::handle { background: @line; }
+#floatBar, #card, #toast, #wheel { background: @pane2; border: 1px solid @line; border-radius: 10px; }
+#toast { padding: 9px 16px; }
+#mute { color: @mute; }
+)");
+    const QList<QPair<QString, QString>> map{
+        {"@onacc", onAccent().name()}, {"@acc", accent().name()}, {"@bg", h(x.bg)}, {"@pane2", h(x.pane2)},
+        {"@pane", h(x.pane)}, {"@rib", h(x.rib)}, {"@line", h(x.line)}, {"@ink", h(x.ink)},
+        {"@mute", h(x.mute)}, {"@hov", h(x.hov)}, {"@selb", h(x.selb)}};
+    for (const auto &kv : map) s.replace(kv.first, kv.second);
+    return s;
+}
+
+static QString iconBody(const QString &name) {
+    static const QHash<QString, QString> m{
+        {"undo", "<path d='M8 6 4 10l4 4'/><path d='M4 10h10a6 6 0 0 1 0 12h-3'/>"},
+        {"redo", "<path d='m16 6 4 4-4 4'/><path d='M20 10H10a6 6 0 0 0 0 12h3'/>"},
+        {"bold", "<path d='M7 5h6a3.5 3.5 0 0 1 0 7H7zM7 12h7a3.5 3.5 0 0 1 0 7H7z' stroke-width='2.4'/>"},
+        {"italic", "<path d='M11 5h7M6 19h7M14.5 5l-5 14'/>"},
+        {"underline", "<path d='M7 4v7a5 5 0 0 0 10 0V4M5 20h14'/>"},
+        {"strike", "<path d='M5 12h14M16 7c-1-2-7-3-8 0s2 4 4 5M8 17c1 2 8 3 8.5-1'/>"},
+        {"color", "<path d='m6 16 6-12 6 12M8.5 11h7'/><path d='M4 21h16' stroke-width='3'/>"},
+        {"marker", "<path d='m9 14 8-9 3 3-9 8zM9 14l-3 4h5l1-2M4 21h16'/>"},
+        {"bullets", "<path d='M9 6h11M9 12h11M9 18h11'/><path d='M4.5 6h.1M4.5 12h.1M4.5 18h.1' stroke-width='2.8'/>"},
+        {"numbers", "<path d='M10 6h10M10 12h10M10 18h10M4 4.5 5.5 4v4M4 11h2.5L4 14h2.5M4 16.5h2.5L5 18l1.5 1.5H4'/>"},
+        {"indent", "<path d='M4 5h16M11 10h9M11 14h9M4 19h16M4 9l3 3-3 3'/>"},
+        {"outdent", "<path d='M4 5h16M11 10h9M11 14h9M4 19h16M7 9l-3 3 3 3'/>"},
+        {"todo", "<rect x='4' y='4' width='16' height='16' rx='4'/><path d='m8 12 3 3 5-6'/>"},
+        {"rtl", "<path d='M17 4v11M13 4v11M19 4h-9a3.5 3.5 0 0 0 0 7h3M8 17l-3 3 3 3M5 20h14'/>"},
+        {"ltr", "<path d='M14 4v11M10 4v11M16 4H9a3.5 3.5 0 0 0 0 7h1M16 17l3 3-3 3M19 20H5'/>"},
+        {"auto", "<path d='m4 16 5-11 5 11M6 12h6M17 8v10M14.5 15.5 17 18l2.5-2.5'/>"},
+        {"clear", "<path d='m7 20-4-4L13 6l6 6-8 8zM9 10l6 6M11 20h10'/>"},
+        {"link", "<path d='M10 14a4 4 0 0 0 6 .5l3-3a4 4 0 0 0-6-6l-1.5 1.5M14 10a4 4 0 0 0-6-.5l-3 3a4 4 0 0 0 6 6L12.500 17'/>"},
+        {"paste", "<rect x='6' y='5' width='12' height='16' rx='2'/><path d='M9 5V3h6v2M9 11h6M9 15h6'/>"},
+        {"textbox", "<rect x='3' y='5' width='18' height='14' rx='2'/><path d='M8 9h8M12 9v7'/>"},
+        {"picture", "<rect x='3' y='4' width='18' height='16' rx='2'/><circle cx='8.500' cy='9' r='1.500'/><path d='m4 18 5-5 4 4 3-3 4 4'/>"},
+        {"pdf", "<path d='M6 3h9l4 4v14H6zM15 3v4h4M9 13h6M9 17h6'/>"},
+        {"templates", "<rect x='3' y='3' width='8' height='8' rx='1.500'/><circle cx='17' cy='7' r='4'/><path d='m7 13 4 8H3zM14 14h7v7h-7z'/>"},
+        {"date", "<rect x='3' y='5' width='18' height='16' rx='2'/><path d='M3 10h18M8 3v4M16 3v4'/>"},
+        {"page", "<path d='M6 3h9l4 4v14H6zM12.500 11v6M9.500 14h6'/>"},
+        {"section", "<path d='M4 4h11l5 5v11H4zM12 10v6M9 13h6'/>"},
+        {"type", "<path d='M5 7V4h14v3M12 4v16M9 20h6'/>"},
+        {"lasso", "<path d='M12 4c5 0 9 2.500 9 6s-4 6-9 6-9-2.500-9-6 4-6 9-6z' stroke-dasharray='3 2.500'/><path d='M7 15c-2 1-2 4 1 5'/>"},
+        {"eraser", "<path d='m8 20-5-5L13.500 4.500a2 2 0 0 1 3 0l4 4a2 2 0 0 1 0 3L12 20zM8 10l7 7M8 20h13'/>"},
+        {"shape", "<rect x='3' y='11' width='10' height='10' rx='1'/><circle cx='15.500' cy='8.500' r='5.500'/>"},
+        {"line", "<path d='M5 19 19 5'/>"},
+        {"arrow", "<path d='M5 19 19 5M10 5h9v9'/>"},
+        {"rectangle", "<rect x='4' y='6' width='16' height='12' rx='1'/>"},
+        {"ellipse", "<ellipse cx='12' cy='12' rx='9' ry='7'/>"},
+        {"ruler", "<path d='M3 16 16 3l5 5L8 21zM7 12l2 2M10 9l2 2M13 6l2 2'/>"},
+        {"finger", "<path d='M9 12V5a2 2 0 0 1 4 0v6l5 1a2 2 0 0 1 2 2.500L19 21h-8l-6-7a1.800 1.800 0 0 1 2.700-2.300z'/>"},
+        {"plus", "<path d='M12 5v14M5 12h14'/>"},
+        {"minus", "<path d='M5 12h14'/>"},
+        {"fit", "<path d='M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5'/>"},
+        {"print", "<path d='M7 9V3h10v6M7 18H4v-8h16v8h-3M7 14h10v7H7z'/>"},
+        {"split", "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M12 4v16'/>"},
+        {"read", "<path d='M3 5c3-1.500 6-1.500 9 1 3-2.500 6-2.500 9-1v14c-3-1.500-6-1.500-9 1-3-2.500-6-2.500-9-1zM12 6v14'/>"},
+        {"rules", "<path d='M3 6h18M3 11h18M3 16h18M3 21h18'/>"},
+        {"palette", "<path d='M12 3a9 9 0 1 0 0 18c2 0 2-1.500 1.500-2.500S13 16 15 16h3a3 3 0 0 0 3-3c0-6-4-10-9-10z'/><path d='M7.500 11h.1M10 7h.1M15 7h.1' stroke-width='3'/>"},
+        {"theme", "<circle cx='12' cy='12' r='8'/><path d='M12 4v16a8 8 0 0 0 0-16z' fill='currentColor'/>"},
+        {"a4", "<rect x='5' y='3' width='14' height='18' rx='1' stroke-dasharray='3 2'/>"},
+        {"portrait", "<rect x='6' y='3' width='12' height='18' rx='2'/>"},
+        {"settings", "<circle cx='12' cy='12' r='3'/><path d='M12 3v3M12 18v3M3 12h3M18 12h3M5.600 5.600l2.100 2.100M16.300 16.300l2.100 2.100M18.400 5.600l-2.100 2.100M7.700 16.300l-2.100 2.100'/>"},
+        {"cloud", "<path d='M7 18a4.500 4.500 0 0 1-.5-9 6 6 0 0 1 11.500 1.500A3.800 3.800 0 0 1 17 18z'/>"},
+        {"panes", "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M9 4v16'/>"},
+        {"search", "<circle cx='11' cy='11' r='6.500'/><path d='m16 16 4.500 4.500'/>"},
+        {"trash", "<path d='M4 7h16M9 7V4h6v3M6 7l1 14h10l1-14M10 11v6M14 11v6'/>"},
+        {"more", "<path d='M5 12h.1M12 12h.1M19 12h.1' stroke-width='3'/>"},
+        {"lock", "<rect x='5' y='11' width='14' height='9' rx='2'/><path d='M8 11V8a4 4 0 0 1 8 0v3'/>"},
+        {"rotl", "<path d='M4 5v6h6M5 11a8 8 0 1 1 1 6'/>"},
+        {"rotr", "<path d='M20 5v6h-6M19 11a8 8 0 1 0-1 6'/>"},
+        {"back", "<rect x='9' y='9' width='11' height='11' rx='2'/><path d='M15 9V4H4v11h5'/>"},
+        {"copy", "<rect x='9' y='9' width='11' height='11' rx='2'/><path d='M15 9V4H4v11h5'/>"},
+        {"close", "<path d='M6 6l12 12M18 6 6 18'/>"},
+        {"swap", "<path d='M4 8h15l-4-4M20 16H5l4 4'/>"},
+        {"pages", "<rect x='4' y='3' width='7' height='8'/><rect x='13' y='3' width='7' height='8'/><rect x='4' y='13' width='7' height='8'/><rect x='13' y='13' width='7' height='8'/>"},
+    };
+    return m.value(name);
+}
+
+QIcon Theme::icon(const QString &name, const QColor &color) const {
+    const QColor c = color.isValid() ? color : QColor::fromRgb(p().ink);
+    QString svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='@c' "
+                  "stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'>" + iconBody(name) + "</svg>";
+    svg.replace("@c", c.name()).replace("currentColor", c.name());
+    QSvgRenderer r(svg.toUtf8());
+    QPixmap px(48, 48);
+    px.fill(Qt::transparent);
+    QPainter painter(&px);
+    r.render(&painter);
+    return QIcon(px);
+}
+
+QPixmap Theme::tinted(const QString &name, const QColor &color, int size) const {
+    static QHash<QString, QPixmap> cache;
+    const QString key = name + color.name() + QString::number(size);
+    auto it = cache.constFind(key);
+    if (it != cache.constEnd()) return *it;
+    QImage src(":/icons/" + name + ".png");
+    src = src.scaled(size * 2, size * 2, Qt::KeepAspectRatio, Qt::SmoothTransformation)
+              .convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    QImage out = src;
+    QPainter painter(&out);
+    painter.setCompositionMode(QPainter::CompositionMode_Multiply);
+    painter.fillRect(out.rect(), color);
+    painter.setCompositionMode(QPainter::CompositionMode_DestinationIn);
+    painter.drawImage(0, 0, src);
+    painter.end();
+    QPixmap px = QPixmap::fromImage(out);
+    px.setDevicePixelRatio(2);
+    cache.insert(key, px);
+    return px;
+}
+
+QIcon Theme::dot(const QColor &color, int size) {
+    QPixmap px(size * 2, size * 2);
+    px.fill(Qt::transparent);
+    QPainter painter(&px);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(QColor(128, 128, 128, 160), 2));
+    painter.setBrush(color.isValid() ? QBrush(color) : QBrush(Qt::NoBrush));
+    painter.drawEllipse(2, 2, size * 2 - 4, size * 2 - 4);
+    if (!color.isValid()) painter.drawLine(8, size * 2 - 8, size * 2 - 8, 8);
+    return QIcon(px);
+}
+
+QList<Pen> Theme::startingPens() {
+    return {{false, "auto", 3.5}, {false, "#e5534b", 3.5}, {false, "#4f8ff7", 3.5}, {false, "#3fbf7f", 5},
+            {true, "#ffe14d", 18}, {true, "#7dff9a", 18}};
+}
+
+QList<Pen> Theme::pens() const {
+    const QJsonArray a = QJsonDocument::fromJson(m_prefs.value("pens").toByteArray()).array();
+    QList<Pen> out;
+    for (const QJsonValue &v : a) {
+        const QJsonObject o = v.toObject();
+        out << Pen{o.value("hl").toBool(), o.value("c").toString("auto"), o.value("w").toDouble(3.5)};
+    }
+    return out.isEmpty() ? startingPens() : out;
+}
+
+void Theme::setPens(const QList<Pen> &pens) {
+    QJsonArray a;
+    for (const Pen &p : pens) a << QJsonObject{{"hl", p.highlighter}, {"c", p.color}, {"w", p.width}};
+    m_prefs.setValue("pens", QJsonDocument(a).toJson(QJsonDocument::Compact));
+    emit pensChanged();
+}
+
+QJsonObject Theme::newPagePaper() const {
+    const QJsonObject o = QJsonDocument::fromJson(m_prefs.value("paper").toByteArray()).object();
+    return o.isEmpty() ? defaultPaper() : o;
+}
+
+void Theme::setNewPagePaper(const QJsonObject &paper) {
+    m_prefs.setValue("paper", QJsonDocument(paper).toJson(QJsonDocument::Compact));
+}
+
+} // namespace sn
