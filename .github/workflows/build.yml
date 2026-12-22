@@ -65,7 +65,8 @@ jobs:
       - name: Build
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
-          cmake --build build --parallel
+          set -o pipefail
+          cmake --build build --parallel 2>&1 | tee build.log || { grep -E "error" build.log | head -10 | sed 's/^/::error::/'; exit 1; }
       - name: Sync tests
         run: node tests/sync_test.mjs build/snserve
       - name: Window tests

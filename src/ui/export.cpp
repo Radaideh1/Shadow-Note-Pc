@@ -207,7 +207,7 @@ static void compose(Library *lib, const QString &overlay, const QList<Under> &un
             one.replaceKey("/XObject", xobjects);
             resources.mergeResources(one);
         }
-        if (!content.empty()) sheet.addPageContents(pdf.newStream(content), true);
+        if (!content.empty()) sheet.addPageContents(QPDFObjectHandle::newStream(&pdf, content), true); // also in qpdf 10
     }
     QPDFWriter writer(pdf, out.toUtf8().constData());
     writer.write();
