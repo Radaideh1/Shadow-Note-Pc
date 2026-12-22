@@ -1,0 +1,120 @@
+// The library on disk: the same "shadow-data" layout as the sync server.
+//   items/<id>.json, docs/<id>.json   = {"rev": n, "rec": {...}}
+//   files/<id>.bin + files/<id>.json  = {id,name,type,size,rev}
+//   config.json                       = {"code": "...", "rev": n}
+// Records stay raw QJsonObjects, so fields this version does not know survive a save.
+#pragma once
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QObject>
+#include <QStringList>
+#include <QTimer>
+
+namespace sn {
+
+enum class Kind { Item, Doc };
+
+QString newId();
+bool isSafeId(const QString &id);
+double nowMs();
+/// Which of two copies of the same record wins (same rule on every version).
+bool isNewer(const QJsonObject &a, double bUpdatedAt, const QString &bDev);
+bool writeAtomic(const QString &path, const QByteArray &bytes);
+QJsonObject defaultPaper();
+
+class Library : public QObject {
+    Q_OBJECT
+public:
+    explicit Library(QObject *parent = nullptr);
+    ~Library() override;
+
+    /// Opens (or creates) a data folder. Unreadable files are skipped and listed in problems().
+    bool open(const QString &dir, QString *error = nullptr);
+    QString dir() const { return m_dir; }
+    QString device() const { return m_device; }
+    void setDevice(const QString &d) { m_device = d; }
+    QStringList problems() const { return m_problems; }
+
+    // --- pairing and revisions ---
+    QString code() const { return m_code; }
+    void newCode();
+    qint64 rev() const { return m_rev; }
+
+    // --- records ---
+    bool has(Kind k, const QString &id) const { return index(k).contains(id); }
+    QJsonObject item(const QString &id) const { return m_items.value(id); }
+    QJsonObject doc(const QString &id) const;
+    double updatedAt(Kind k, const QString &id) const { return index(k).value(id).updatedAt; }
+    QStringList idsChangedSince(Kind k, qint64 since) const;
+    QStringList ids(Kind k) const { return index(k).keys(); }
+    /// A change made on this PC: stamped with the time and this device, stored and announced.
+    bool saveLocal(Kind k, QJsonObject rec);
+    /// A record from another device: stored only if newer than ours.
+    bool saveRemote(Kind k, const QJsonObject &rec);
+
+    // --- tree ---
+    QList<QJsonObject> children(const QString &parentId, const QStringList &types = {}) const;
+    QList<QJsonObject> deletedItems() const;
+    bool isInside(const QString &id, const QString &ancestor) const;
+    /// False when the item or anything above it is in the Recycle bin (or missing).
+    bool isAlive(const QString &id) const;
+    QJsonObject ancestor(const QString &id, const QString &type) const;
+    QStringList path(const QString &id) const;
+    QString addItem(const QString &type, const QString &parentId, const QString &title, const QJsonObject &extra = {});
+    void setField(const QString &id, const QString &key, const QJsonValue &value);
+    void remove(const QString &id) { setField(id, QStringLiteral("deleted"), true); }
+    void restore(const QString &id);
+    void purge(const QString &id);
+    void move(const QString &id, const QString &parentId, int index = -1);
+    void shift(const QString &id, int step);
+    static bool canParent(const QString &parentType, const QString &childType);
+
+    // --- files (PDF bytes) ---
+    bool hasFile(const QString &id) const { return m_files.contains(id); }
+    QJsonObject fileMeta(const QString &id) const; // {id,name,type,size}
+    QStringList fileIds() const { return m_files.keys(); }
+    QStringList filesChangedSince(qint64 since) const;
+    QString filePath(const QString &id) const;
+    /// Files are never overwritten: the same id is the same file.
+    bool addFile(const QString &id, const QString &name, const QString &type, const QByteArray &bytes, bool local);
+
+    int liveCount(const QString &type) const;
+    void flushConfig();
+
+    // --- backups (the web app's backup format) ---
+    bool exportBackup(const QString &path, QString *error = nullptr) const;
+    bool importBackup(const QString &path, int *restored, QString *error = nullptr);
+    /// One dated backup a day in <dir>/backups, the last `keep` are kept.
+    void autoBackup(int keep = 14) const;
+
+signals:
+    /// Stored on this PC by the user (to be sent to the other devices).
+    void localChanged(sn::Kind kind, const QString &id);
+    void localFile(const QString &id);
+    /// Arrived from another device (or a backup).
+    void remoteChanged(sn::Kind kind, const QString &id);
+    void fileArrived(const QString &id);
+    /// The tree (names, order, colours…) changed, whoever did it.
+    void treeChanged();
+
+private:
+    struct Stamp { qint64 rev = 0; double updatedAt = 0; QString dev; };
+    const QHash<QString, Stamp> &index(Kind k) const { return k == Kind::Item ? m_itemIdx : m_docIdx; }
+    QHash<QString, Stamp> &index(Kind k) { return k == Kind::Item ? m_itemIdx : m_docIdx; }
+    bool store(Kind k, const QJsonObject &rec);
+    QString recPath(Kind k, const QString &id) const;
+    void scheduleConfig() { if (!m_cfgTimer.isActive()) m_cfgTimer.start(); }
+
+    QString m_dir, m_device, m_code;
+    qint64 m_rev = 0;
+    QHash<QString, QJsonObject> m_items;
+    QHash<QString, Stamp> m_itemIdx, m_docIdx;
+    QHash<QString, QJsonObject> m_files; // includes rev
+    mutable QHash<QString, QJsonObject> m_docCache;
+    mutable QStringList m_cacheOrder;
+    QStringList m_problems;
+    QTimer m_cfgTimer;
+};
+
+} // namespace sn

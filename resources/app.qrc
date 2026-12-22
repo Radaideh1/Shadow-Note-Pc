@@ -1,0 +1,13 @@
+<RCC>
+  <qresource prefix="/">
+    <file>templates.json</file>
+    <file>icons/AppIcon.png</file>
+    <file>icons/Cover.png</file>
+    <file>icons/IconBag.png</file>
+    <file>icons/IconBook.png</file>
+    <file>icons/IconGroup.png</file>
+    <file>icons/IconHighlighter.png</file>
+    <file>icons/IconPen.png</file>
+    <file>icons/IconSection.png</file>
+  </qresource>
+</RCC>
