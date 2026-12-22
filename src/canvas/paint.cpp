@@ -1,7 +1,11 @@
 #include "paint.h"
 #include <QBuffer>
 #include <QCache>
+#include <QCoreApplication>
+#include <QDir>
 #include <QFile>
+#include <QSaveFile>
+#include <QStandardPaths>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QSvgRenderer>
@@ -178,8 +182,53 @@ void paintImage(QPainter &g, const QJsonObject &o, bool light) {
 // ---------------------------------------------------------------- PDF
 
 PdfStore &PdfStore::get() {
-    static PdfStore *s = new PdfStore; // lives as long as the program
+    static PdfStore *s = [] {
+        auto *store = new PdfStore; // lives as long as the program
+        store->m_io.setMaxThreadCount(1);
+        QObject::connect(qApp, &QCoreApplication::aboutToQuit, store, [store] { store->m_io.waitForDone(3000); });
+        return store;
+    }();
     return *s;
+}
+
+void PdfStore::setFolder(const QString &filesDir) {
+    m_dir = filesDir;
+    m_disk = QStandardPaths::writableLocation(QStandardPaths::CacheLocation) + "/pdf";
+    QDir().mkpath(m_disk);
+    // the newest 500 MB stay
+    m_io.start([dir = m_disk] {
+        qint64 total = 0;
+        for (const QFileInfo &f : QDir(dir).entryInfoList({"*.png"}, QDir::Files, QDir::Time))
+            if ((total += f.size()) > 500ll * 1024 * 1024) QFile::remove(f.filePath());
+    });
+}
+
+QString PdfStore::diskPath(const QString &file, int index, int width) const {
+    return QString("%1/%2_%3_%4.png").arg(m_disk, file).arg(index).arg(width);
+}
+
+void PdfStore::keep(const QString &file, int index, const QImage &img) {
+    const QString key = file + '/' + QString::number(index);
+    m_bytes -= m_cache.value(key).sizeInBytes();
+    m_cache.insert(key, img);
+    m_bytes += img.sizeInBytes();
+    m_order.removeAll(key);
+    m_order << key;
+    while (m_bytes > 384ll * 1024 * 1024 && m_order.size() > 1) m_bytes -= m_cache.take(m_order.takeFirst()).sizeInBytes();
+    emit ready(file, index);
+}
+
+void PdfStore::render(const QString &file, int index, int width) {
+    const QString key = file + '/' + QString::number(index);
+    if (Doc *d = open(file)) {
+        const QSizeF s = d->doc->pagePointSize(index);
+        if (s.width() > 0) {
+            m_widths.insert(key, width);
+            d->renderer->requestPage(index, QSize(width, int(width * s.height() / s.width())));
+            return;
+        }
+    }
+    m_waiting.remove(key);
 }
 
 PdfStore::Doc *PdfStore::open(const QString &file) {
@@ -201,13 +250,12 @@ PdfStore::Doc *PdfStore::open(const QString &file) {
                 const QString key = file + '/' + QString::number(page);
                 m_waiting.remove(key);
                 if (img.isNull()) return;
-                m_bytes -= m_cache.value(key).sizeInBytes();
-                m_cache.insert(key, img);
-                m_bytes += img.sizeInBytes();
-                m_order.removeAll(key);
-                m_order << key;
-                while (m_bytes > 384ll * 1024 * 1024 && m_order.size() > 1) m_bytes -= m_cache.take(m_order.takeFirst()).sizeInBytes();
-                emit ready(file, page);
+                if (const int w = m_widths.take(key); w && !m_disk.isEmpty())
+                    m_io.start([path = diskPath(file, page, w), img] {
+                        QSaveFile f(path);
+                        if (f.open(QIODevice::WriteOnly) && img.save(&f, "PNG", 80)) f.commit();
+                    });
+                keep(file, page, img);
             });
     return &m_docs.insert(file, d).value();
 }
@@ -222,12 +270,23 @@ QImage PdfStore::page(const QString &file, int index, int width) {
         if (have.width() >= want) return have;
     }
     if (!m_waiting.contains(key)) {
-        if (Doc *d = open(file)) {
-            const QSizeF s = d->doc->pagePointSize(index);
-            if (s.width() > 0) {
-                m_waiting.insert(key);
-                d->renderer->requestPage(index, QSize(want, int(want * s.height() / s.width())));
-            }
+        m_waiting.insert(key);
+        const QString path = diskPath(file, index, want);
+        if (!m_disk.isEmpty() && QFile::exists(path)) {
+            m_io.start([this, path, file, index, key, want] {
+                const QImage img(path);
+                QMetaObject::invokeMethod(this, [this, img, path, file, index, key, want] {
+                    if (img.isNull()) { // a broken copy: draw it again
+                        QFile::remove(path);
+                        render(file, index, want);
+                        return;
+                    }
+                    m_waiting.remove(key);
+                    keep(file, index, img);
+                }, Qt::QueuedConnection);
+            });
+        } else {
+            render(file, index, want);
         }
     }
     return have;

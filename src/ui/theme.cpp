@@ -1,5 +1,8 @@
 #include "theme.h"
 #include "core/library.h"
+#include <QCoreApplication>
+#include <QDir>
+#include <QFontDatabase>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -23,6 +26,13 @@ const QList<Palette> &palettes() {
 }
 
 bool isLight(const QColor &c) { return 0.299 * c.redF() + 0.587 * c.greenF() + 0.114 * c.blueF() > 0.55; }
+
+void loadFonts() {
+    for (const QString &dir : {QStringLiteral(":/fonts"), QCoreApplication::applicationDirPath() + "/fonts"}) {
+        const QDir d(dir);
+        for (const QString &f : d.entryList({"*.ttf", "*.otf"})) QFontDatabase::addApplicationFont(d.filePath(f));
+    }
+}
 
 Theme::Theme() : m_prefs(QSettings::IniFormat, QSettings::UserScope, "ShadowNote", "ShadowNote") {}
 

@@ -26,6 +26,8 @@ public:
 
 protected:
     void closeEvent(QCloseEvent *e) override;
+    void resizeEvent(QResizeEvent *e) override;
+    bool eventFilter(QObject *o, QEvent *e) override; // dragging pens along the toolbar
 
 private:
     void buildTopBar();
@@ -47,6 +49,8 @@ private:
     void penEditor(int index);
     void updateCloud();
     void quit();
+    /// Beside the page when there is room, over it when there is not.
+    void layoutPanes();
 
     Library *m_lib;
     SyncServer *m_server;
@@ -67,6 +71,9 @@ private:
     QLabel *m_zoomLabel = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     bool m_quitting = false, m_saidTray = false;
+    bool m_floating = false, m_dragging = false;
+    int m_dockedMode = 0;
+    QPoint m_dragStart;
 };
 
 } // namespace sn

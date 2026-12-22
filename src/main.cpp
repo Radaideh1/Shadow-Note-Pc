@@ -46,8 +46,7 @@ int main(int argc, char **argv) {
     }
 
     sn::Theme &theme = sn::Theme::get();
-    const QDir fonts(app.applicationDirPath() + "/fonts");
-    for (const QString &f : fonts.entryList({"*.ttf", "*.otf"})) QFontDatabase::addApplicationFont(fonts.filePath(f));
+    sn::loadFonts();
     QFont ui(QFontDatabase::hasFamily("IBM Plex Sans Arabic") ? "IBM Plex Sans Arabic" : "Segoe UI");
     ui.setPixelSize(13);
     app.setFont(ui);

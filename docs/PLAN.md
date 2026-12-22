@@ -19,7 +19,7 @@ All phases 0–9 of the handoff have a first implementation. "Tested" means cove
 
 | Phase | State |
 |---|---|
-| 0 Repo, CMake, CI, FORMAT.md | written; Windows zip and Linux tar.gz (no AppImage yet) |
+| 0 Repo, CMake, CI, FORMAT.md | done; Windows folder and Linux AppImage |
 | 1 Core | tested with generated data, **not yet with a real `shadow-data` folder** |
 | 2 Sync server, tray | protocol tested; **not yet with a real iPad** |
 | 3 Panes, ribbon, themes, settings, bin | done |
@@ -32,16 +32,12 @@ All phases 0–9 of the handoff have a first implementation. "Tested" means cove
 
 ## Known gaps
 
-- Print / PDF export draws PDF pages as 300 dpi pictures, not vector.
-- The design fonts (IBM Plex Sans Arabic, Noto Naskh, JetBrains Mono) are not bundled.
-- The PDF page cache is in memory only.
-- Side panes do not float over the page in a narrow window.
-- Pens are reordered from a menu, not by dragging.
-- Saving runs on the main thread.
-- Keyboard shortcuts of section 18 are only partly covered.
+- Printing on paper draws PDF pages as 300 dpi pictures (saving as PDF keeps them vector).
+- Pages are opened, and sync messages are encoded and decoded, on the main thread (saving is not).
+- A page saved in the last moment before a crash or power cut can be lost (it is written just after).
 
 ## Next
 
 1. Try with a copy of the real `shadow-data` and sync with the iPad.
 2. Try pen and touch on a real device; compare strokes with the iPad.
-3. Close the gaps above.
+3. Open pages and handle sync messages off the main thread.

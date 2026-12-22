@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Shadow Note
+Comment=Notes, and the sync server for your other devices
+Exec=ShadowNote %f
+Icon=shadownote
+Categories=Office;
+MimeType=application/pdf;

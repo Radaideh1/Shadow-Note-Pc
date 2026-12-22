@@ -58,12 +58,14 @@ static QJsonObject readObject(const QString &path, bool *ok = nullptr) {
 }
 
 Library::Library(QObject *parent) : QObject(parent) {
+    m_writer.setMaxThreadCount(1);
     m_cfgTimer.setSingleShot(true);
     m_cfgTimer.setInterval(300);
     connect(&m_cfgTimer, &QTimer::timeout, this, &Library::flushConfig);
 }
 
 Library::~Library() {
+    flush();
     if (m_cfgTimer.isActive()) flushConfig();
 }
 
@@ -72,7 +74,21 @@ static QString makeCode() {
     return QStringLiteral("%1-%2").arg(part()).arg(part());
 }
 
+static QByteArray wrapped(qint64 rev, const QJsonObject &rec) {
+    return QJsonDocument(QJsonObject{{"rev", rev}, {"rec", rec}}).toJson(QJsonDocument::Compact);
+}
+
+bool Library::flush() {
+    m_writer.waitForDone();
+    for (auto it = m_pending.begin(); it != m_pending.end();) {
+        if (it->state->load() == 1 || writeAtomic(recPath(Kind::Doc, it.key()), wrapped(it->rev, it->rec))) it = m_pending.erase(it);
+        else ++it;
+    }
+    return m_pending.isEmpty();
+}
+
 bool Library::open(const QString &dir, QString *error) {
+    flush();
     QDir d(dir);
     for (const char *sub : {"items", "docs", "files"}) {
         if (!d.mkpath(QLatin1String(sub))) {
@@ -134,6 +150,7 @@ QString Library::recPath(Kind k, const QString &id) const {
 }
 
 QJsonObject Library::doc(const QString &id) const {
+    if (const auto p = m_pending.constFind(id); p != m_pending.constEnd()) return p->rec;
     auto it = m_docCache.constFind(id);
     if (it != m_docCache.constEnd()) return it.value();
     if (!m_docIdx.contains(id)) return {};
@@ -145,11 +162,29 @@ QJsonObject Library::doc(const QString &id) const {
     return rec;
 }
 
-bool Library::store(Kind k, const QJsonObject &rec) {
+bool Library::store(Kind k, const QJsonObject &rec, bool background) {
     const QString id = rec.value("id").toString();
     const qint64 rev = m_rev + 1;
-    const QByteArray bytes = QJsonDocument(QJsonObject{{"rev", rev}, {"rec", rec}}).toJson(QJsonDocument::Compact);
-    if (!writeAtomic(recPath(k, id), bytes)) return false;
+    if (k == Kind::Doc && background) {
+        auto state = std::make_shared<std::atomic<int>>(0);
+        m_pending.insert(id, {rec, rev, state});
+        const QString path = recPath(k, id);
+        m_writer.start([this, path, id, rev, rec, state] {
+            const bool ok = writeAtomic(path, wrapped(rev, rec));
+            state->store(ok ? 1 : 2);
+            QMetaObject::invokeMethod(this, [this, id, state, ok] {
+                const auto p = m_pending.constFind(id);
+                if (p == m_pending.constEnd() || p->state != state) return; // saved again since
+                if (ok) m_pending.remove(id);
+                else emit writeFailed(id);
+            }, Qt::QueuedConnection);
+        });
+    } else {
+        // an older copy still on its way must not land on top of this one
+        if (k == Kind::Doc && m_pending.contains(id)) m_writer.waitForDone();
+        if (!writeAtomic(recPath(k, id), wrapped(rev, rec))) return false;
+        if (k == Kind::Doc) m_pending.remove(id);
+    }
     m_rev = rev;
     index(k).insert(id, {rev, rec.value("updatedAt").toDouble(), rec.value("dev").toString()});
     if (k == Kind::Item) {
@@ -173,7 +208,7 @@ bool Library::saveLocal(Kind k, QJsonObject rec) {
     if (cur != index(k).constEnd()) t = std::max(t, cur->updatedAt + 1);
     rec.insert("updatedAt", t);
     rec.insert("dev", m_device);
-    if (!store(k, rec)) return false;
+    if (!store(k, rec, true)) return false;
     emit localChanged(k, id);
     if (k == Kind::Item) emit treeChanged();
     return true;

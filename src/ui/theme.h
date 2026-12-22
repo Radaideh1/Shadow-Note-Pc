@@ -61,6 +61,9 @@ private:
     mutable QSettings m_prefs;
 };
 
+/// The design fonts built into the program, plus any TTF/OTF in a "fonts" folder next to it.
+void loadFonts();
+
 /// Whether a colour is light enough to need dark writing on it.
 bool isLight(const QColor &c);
 

@@ -12,6 +12,7 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
+#include <QMouseEvent>
 #include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
@@ -116,6 +117,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
             if (p) p->save();
     });
     connect(server, &SyncServer::devicesChanged, this, &MainWindow::updateCloud);
+    connect(lib, &Library::writeFailed, this, [this] { toast("Could not save the page — check the disk"); });
     connect(&Theme::get(), &Theme::changed, this, &MainWindow::restyle);
     connect(&Theme::get(), &Theme::pensChanged, this, [this] { rebuildPenButtons(); syncButtons(); });
     connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
@@ -145,6 +147,8 @@ PageView *MainWindow::makeView() {
     auto *p = new PageView(m_lib, &m_tools);
     connect(p, &PageView::toast, this, &MainWindow::toast);
     connect(p, &PageView::activated, this, [this](PageView *v) {
+        // a touch on the page puts away the columns that float over it
+        if (m_floating && m_panes->mode() != 2) m_panes->setMode(2);
         if (m_active == v) return;
         m_active = v;
         if (m_side) {
@@ -301,7 +305,10 @@ void MainWindow::buildTopBar() {
         });
         d.exec();
     });
-    top("panes", "panes", "Show or hide the columns", [this] { m_panes->setMode(m_panes->mode() + 1); });
+    top("panes", "panes", "Show or hide the columns", [this] {
+        m_panes->setMode(m_panes->mode() + 1);
+        layoutPanes();
+    });
 }
 
 static QFrame *separator() {
@@ -380,7 +387,7 @@ void MainWindow::buildRibbon() {
     m_font = combo(170);
     for (const auto &f : QList<QPair<QString, QString>>{{"Plex Sans Arabic", "IBM Plex Sans Arabic"}, {"Naskh (Arabic)", "Noto Naskh Arabic"},
                                                         {"Calibri", "Calibri"}, {"Segoe UI", "Segoe UI"}, {"Arial", "Arial"},
-                                                        {"Times New Roman", "Times New Roman"}, {"Mono", "Consolas"}})
+                                                        {"Times New Roman", "Times New Roman"}, {"Mono", "JetBrains Mono"}})
         m_font->addItem(f.first, f.second);
     connect(m_font, &QComboBox::activated, this, [this, format] { format("font", m_font->currentData()); });
     m_size = combo(64);
@@ -659,8 +666,76 @@ void MainWindow::rebuildPenButtons() {
                 setTool(m_tools.tool == Tool::Shape ? Tool::Shape : Tool::Pen, i);
             }
         });
+        b->installEventFilter(this);
         m_penRow->addWidget(b);
         m_penButtons << b;
+    }
+}
+
+bool MainWindow::eventFilter(QObject *o, QEvent *e) {
+    auto *b = qobject_cast<QToolButton *>(o);
+    const int from = b ? int(m_penButtons.indexOf(b)) : -1;
+    if (from < 0) return QMainWindow::eventFilter(o, e);
+    if (e->type() == QEvent::MouseButtonPress && static_cast<QMouseEvent *>(e)->button() == Qt::LeftButton) {
+        m_dragStart = static_cast<QMouseEvent *>(e)->globalPosition().toPoint();
+        m_dragging = false;
+    } else if (e->type() == QEvent::MouseMove && (static_cast<QMouseEvent *>(e)->buttons() & Qt::LeftButton)) {
+        const QPoint at = static_cast<QMouseEvent *>(e)->globalPosition().toPoint();
+        if (!m_dragging && (at - m_dragStart).manhattanLength() >= QApplication::startDragDistance()) {
+            m_dragging = true;
+            b->setCursor(Qt::ClosedHandCursor);
+        }
+    } else if (e->type() == QEvent::MouseButtonRelease && m_dragging) {
+        m_dragging = false;
+        b->setDown(false); // a drag is not a click
+        b->unsetCursor();
+        const int x = b->parentWidget()->mapFromGlobal(static_cast<QMouseEvent *>(e)->globalPosition().toPoint()).x();
+        int to = 0;
+        while (to < m_penButtons.size() - 1 && x > m_penButtons[to]->geometry().right()) ++to;
+        auto list = Theme::get().pens();
+        if (to != from && from < list.size() && to < list.size()) {
+            // the pen in hand stays in hand
+            if (m_tools.pen == from) m_tools.pen = to;
+            else if (from < m_tools.pen && to >= m_tools.pen) --m_tools.pen;
+            else if (from > m_tools.pen && to <= m_tools.pen) ++m_tools.pen;
+            list.move(from, to);
+            saveToolState(m_tools);
+            Theme::get().setPens(list);
+        }
+        return true;
+    }
+    return QMainWindow::eventFilter(o, e);
+}
+
+void MainWindow::resizeEvent(QResizeEvent *e) {
+    QMainWindow::resizeEvent(e);
+    layoutPanes();
+}
+
+void MainWindow::layoutPanes() {
+    if (!m_panes) return;
+    const bool floating = width() < 1000;
+    if (floating != m_floating) {
+        m_floating = floating;
+        if (floating) {
+            m_dockedMode = m_panes->mode();
+            m_panes->setParent(centralWidget());
+            m_panes->setAttribute(Qt::WA_StyledBackground);
+            m_panes->setAutoFillBackground(true);
+            m_panes->setMode(2);
+        } else {
+            m_split->insertWidget(0, m_panes);
+            m_split->setStretchFactor(0, 0);
+            m_split->setStretchFactor(1, 1);
+            m_panes->setMode(m_dockedMode);
+            m_split->setSizes({m_dockedMode == 1 ? 260 : 590, std::max(400, width() - 590)});
+        }
+    }
+    if (m_floating) {
+        centralWidget()->layout()->activate();
+        const int w = std::min(m_panes->mode() == 1 ? 280 : 590, centralWidget()->width());
+        m_panes->setGeometry(0, m_split->y(), w, m_split->height());
+        m_panes->raise();
     }
 }
 
@@ -822,6 +897,15 @@ void MainWindow::buildShortcuts() {
     key(QKeySequence("Ctrl+="), [this] { view()->setZoom(view()->zoom() * 1.25); });
     key(QKeySequence("Ctrl+-"), [this] { view()->setZoom(view()->zoom() / 1.25); });
     key(QKeySequence("Ctrl+0"), [this] { view()->fitWidth(); });
+    // undo and redo also work right after clicking in the columns
+    auto inPanes = [this](const QKeySequence &k, std::function<void()> fn) {
+        auto *s = new QShortcut(k, m_panes);
+        s->setContext(Qt::WidgetWithChildrenShortcut);
+        connect(s, &QShortcut::activated, this, fn);
+    };
+    inPanes(QKeySequence("Ctrl+Z"), [this] { view()->undo(); });
+    inPanes(QKeySequence("Ctrl+Y"), [this] { view()->redo(); });
+    inPanes(QKeySequence("Ctrl+Shift+Z"), [this] { view()->redo(); });
 }
 
 void MainWindow::addPdfPage(const QString &sectionId) {

@@ -844,9 +844,11 @@ void PageView::keyPressEvent(QKeyEvent *e) {
         m_dirChord = false;
     }
     auto *focus = m_scene.focusItem();
+    if (e->key() == Qt::Key_Escape && focus && focus == m_title) { m_scene.clearFocus(); return; }
     if (focus) { QGraphicsView::keyPressEvent(e); return; }
-    if (e->matches(QKeySequence::Undo)) undo();
-    else if (e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
+    const bool shiftZ = e->key() == Qt::Key_Z && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier);
+    if (shiftZ || e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
+    else if (e->matches(QKeySequence::Undo)) undo();
     else if (e->matches(QKeySequence::Copy)) copySelection();
     else if (e->matches(QKeySequence::Paste)) paste();
     else if (e->key() == Qt::Key_D && e->modifiers() == Qt::ControlModifier) duplicateSelection();
@@ -854,6 +856,7 @@ void PageView::keyPressEvent(QKeyEvent *e) {
     else if (e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) deleteSelection();
     else if (e->key() == Qt::Key_Escape) {
         if (m_wheelOpen) m_wheelOpen = false;
+        else if (m_pages && m_pages->isVisible()) m_pages->hide();
         else if (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty() || !m_selImage.isEmpty() || !m_selBlock.isEmpty())
             clearSelection();
         else { m_tools->tool = Tool::Type; emit toolPicked(); }

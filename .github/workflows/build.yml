@@ -23,6 +23,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Get qpdf
+        shell: pwsh
+        run: |
+          $zip = "qpdf-12.4.4-msvc64.zip"
+          Invoke-WebRequest "https://github.com/qpdf/qpdf/releases/download/v12.4.4/$zip" -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne "1923FF288877AF3ED67DCF3CFA2EF17EEBB7E7B230F6775BEEB2AA85DBD6CDAD") { throw "checksum mismatch" }
+          Expand-Archive $zip C:\qpdf
       - name: Build
         shell: pwsh
         run: .\build.ps1 -Deploy -Qt $env:QT_ROOT_DIR
@@ -40,6 +47,8 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: 1
     steps:
       - uses: actions/checkout@v4
       - uses: jurplel/install-qt-action@v4
@@ -51,17 +60,34 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Get qpdf
+        run: sudo apt-get update && sudo apt-get install -y libqpdf-dev pkg-config
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
           cmake --build build --parallel
       - name: Sync tests
         run: node tests/sync_test.mjs build/snserve
-      - name: Package
+      - name: Window tests
+        run: QT_QPA_PLATFORM=offscreen ./build/ui_test
+      - name: AppImage
         run: |
-          cmake --install build --prefix "$PWD/ShadowNote"
-          tar -czf ShadowNote-linux.tar.gz ShadowNote
+          DESTDIR="$PWD/AppDir" cmake --install build
+          mkdir tools && cd tools
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          echo "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage" | sha256sum -c
+          wget -q https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/1-alpha-20250213-1/linuxdeploy-plugin-qt-x86_64.AppImage
+          chmod +x *.AppImage
+          cd ..
+          QMAKE="$QT_ROOT_DIR/bin/qmake" EXTRA_PLATFORM_PLUGINS=libqoffscreen.so OUTPUT=ShadowNote-x86_64.AppImage \
+            tools/linuxdeploy-x86_64.AppImage --appdir AppDir --plugin qt --output appimage
+      - name: The AppImage starts
+        run: |
+          code=0
+          QT_QPA_PLATFORM=offscreen timeout 15 ./ShadowNote-x86_64.AppImage --data "$RUNNER_TEMP/smoke" || code=$?
+          test "$code" = 124   # still running when the time was up
+          test -f "$RUNNER_TEMP/smoke/config.json"
       - uses: actions/upload-artifact@v4
         with:
           name: ShadowNote-linux
-          path: ShadowNote-linux.tar.gz
+          path: ShadowNote-x86_64.AppImage

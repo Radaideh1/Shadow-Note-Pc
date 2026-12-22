@@ -168,9 +168,10 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
     if (!view) return;
     QTextCursor c = textCursor();
     if (e->matches(QKeySequence::Paste)) { view->paste(); return; }
-    if (e->matches(QKeySequence::Undo) && document()->isUndoAvailable()) { document()->undo(); return; }
-    if ((e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier))
-        && document()->isRedoAvailable()) { document()->redo(); return; }
+    const bool redoKey = e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)
+        || (e->key() == Qt::Key_Z && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier));
+    if (redoKey && document()->isRedoAvailable()) { document()->redo(); return; }
+    if (!redoKey && e->matches(QKeySequence::Undo) && document()->isUndoAvailable()) { document()->undo(); return; }
     if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_B) { view->formatText("bold"); return; }
     if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_I) { view->formatText("italic"); return; }
     if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_U) { view->formatText("underline"); return; }

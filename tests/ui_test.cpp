@@ -4,15 +4,21 @@
 #include "core/library.h"
 #include "sync/syncserver.h"
 #include "ui/mainwindow.h"
+#include "ui/panes.h"
 #include "ui/theme.h"
 #include <QApplication>
 #include <QClipboard>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFontDatabase>
+#include <QStandardPaths>
+#include <QDir>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QPainter>
 #include <QPdfDocument>
 #include <QPdfWriter>
+#include <QPdfSelection>
 #include <QPrinter>
 #include <QTabBar>
 #include <QTemporaryDir>
@@ -34,7 +40,11 @@ int main(int argc, char **argv) {
     QTemporaryDir tmp;
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, tmp.filePath("settings"));
     const QString shots = app.arguments().value(1);
-    QFont ui("Segoe UI");
+    QStandardPaths::setTestModeEnabled(true); // the PDF cache goes to a test folder
+    sn::loadFonts();
+    check(QFontDatabase::hasFamily("IBM Plex Sans Arabic") && QFontDatabase::hasFamily("Noto Naskh Arabic")
+              && QFontDatabase::hasFamily("JetBrains Mono"), "design fonts are built in");
+    QFont ui("IBM Plex Sans Arabic");
     ui.setPixelSize(13);
     app.setFont(ui);
 
@@ -159,6 +169,55 @@ int main(int argc, char **argv) {
     drag({{190, 310}, {190, 350}});
     check(count("strokes") == 2, "eraser removes the stroke it crosses");
 
+    // ---- keys
+    QTest::keyClick(view, Qt::Key_Z, Qt::ControlModifier);
+    check(count("strokes") == 3, "Ctrl+Z puts the erased stroke back");
+    QTest::keyClick(view, Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+    check(count("strokes") == 2, "Ctrl+Shift+Z redoes");
+
+    // ---- dragging a pen along the toolbar
+    {
+        QToolButton *first = nullptr, *third = nullptr;
+        for (QToolButton *b : w.findChildren<QToolButton *>()) {
+            if (b->toolTip() == "Pen 1") first = b;
+            if (b->toolTip() == "Pen 3") third = b;
+        }
+        auto *tabsNow = w.findChild<QTabBar *>();
+        tabsNow->setCurrentIndex(2);
+        QTest::qWait(150);
+        const QString was = sn::Theme::get().pens().at(0).color;
+        const QPoint to = first->mapFromGlobal(third->mapToGlobal(third->rect().center()));
+        QTest::mousePress(first, Qt::LeftButton, {}, first->rect().center());
+        QMouseEvent move(QEvent::MouseMove, QPointF(to), first->mapToGlobal(QPointF(to)), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(first, &move);
+        QTest::mouseRelease(first, Qt::LeftButton, {}, to);
+        QTest::qWait(150);
+        check(sn::Theme::get().pens().at(2).color == was, "a pen dragged along the toolbar moves");
+        sn::Theme::get().setPens(sn::Theme::startingPens());
+        tabsNow->setCurrentIndex(0);
+        QTest::qWait(150);
+    }
+
+    // ---- narrow window: the columns float over the page
+    {
+        auto *panes = w.findChild<sn::Panes *>();
+        w.resize(820, 860);
+        QTest::qWait(300);
+        check(w.width() < 1000 && panes->parentWidget() == w.centralWidget() && !panes->isVisible(), "narrow: columns get out of the way");
+        for (QToolButton *b : w.findChildren<QToolButton *>())
+            if (b->toolTip() == "Show or hide the columns") { b->click(); break; }
+        QTest::qWait(200);
+        check(panes->isVisible() && view->width() > 700, "narrow: columns open over the page");
+        shot("8-narrow");
+        QTest::mouseClick(view->viewport(), Qt::LeftButton, {}, QPoint(view->viewport()->width() - 20, 300));
+        QTest::qWait(100);
+        check(!panes->isVisible(), "narrow: a touch on the page closes them");
+        view->scene()->clearFocus();
+        w.resize(1400, 860);
+        QTest::qWait(300);
+        check(panes->parentWidget() != w.centralWidget() && panes->isVisible(), "wide again: columns beside the page");
+    }
+
     // ---- shapes
     check(tool("Shapes (click again to choose)"), "shape tool");
     drag({{520, 240}, {700, 330}});
@@ -234,7 +293,7 @@ int main(int argc, char **argv) {
             QPainter g(&writer);
             for (int i = 0; i < 3; ++i) {
                 if (i) writer.newPage();
-                QFont f = g.font();
+                QFont f("Arial");
                 f.setPointSize(36);
                 g.setFont(f);
                 g.drawText(600, 900, QString("Slide %1").arg(i + 1));
@@ -248,6 +307,34 @@ int main(int argc, char **argv) {
         drag({{150, 300}, {500, 320}});
         check(count("strokes") == 1, "writing on the PDF");
         shot("5-pdf");
+
+        {
+            auto &store = sn::PdfStore::get();
+            const QString fileId = lib.fileIds().first();
+            QTest::qWait(600);
+            check(!QDir(store.cacheFolder()).entryList({fileId + "_*.png"}).isEmpty(), "PDF pages are kept on disk");
+            store.page(fileId, 0, 768);
+            QTest::qWait(700);
+            store.forget(fileId); // as after a restart: nothing in memory
+            check(store.page(fileId, 0, 768).isNull(), "forgotten in memory");
+            QTest::qWait(400);
+            check(store.page(fileId, 0, 768).width() >= 768, "and read back");
+        }
+
+        QPrinter printer(QPrinter::HighResolution);
+        printer.setOutputFormat(QPrinter::PdfFormat);
+        const QString out = tmp.filePath(QString::fromUtf8("تصدير.pdf"));
+        printer.setOutputFileName(out);
+        printer.setFullPage(true);
+        printer.setPageSize(QPageSize(QPageSize::A4));
+        view->save();
+        sn::printPage(&lib, *view, printer);
+        QPdfDocument saved;
+        saved.load(out);
+        check(saved.pageCount() == 3, "exported PDF has its 3 pages");
+        check(saved.getAllText(0).text().contains("Slide 1") && saved.getAllText(2).text().contains("Slide 3"),
+              "PDF pages stay vector (their text is still text)");
+        if (!shots.isEmpty() && saved.pageCount()) saved.render(0, QSize(600, 849)).save(shots + "/7-export.png");
     }
 
     // ---- tree: move, bin, restore
@@ -271,6 +358,18 @@ int main(int argc, char **argv) {
         int n = 0;
         check(other.importBackup(backup, &n) && other.liveCount("page") == lib.liveCount("page")
                   && other.doc(page) == lib.doc(page) && other.fileIds().size() == 1, "backup restores everything");
+    }
+
+    // ---- pages reach the disk in the background, the newest copy last
+    {
+        const QString id = "bg" + sn::newId();
+        for (int i = 0; i < 40; ++i) lib.saveLocal(sn::Kind::Doc, {{"id", id}, {"n", i}});
+        check(lib.doc(id).value("n").toInt() == 39, "a page just saved is read from memory");
+        check(lib.flush(), "everything written");
+        QFile f(lib.dir() + "/docs/" + id + ".json");
+        check(f.open(QIODevice::ReadOnly)
+                  && QJsonDocument::fromJson(f.readAll()).object().value("rec").toObject().value("n").toInt() == 39,
+              "the disk has the newest copy");
     }
 
     // ---- a busy page stays quick

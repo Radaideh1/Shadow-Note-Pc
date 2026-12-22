@@ -1,12 +1,23 @@
 // Print / PDF: only the A4 sheets that have something on them, numbered down each column first.
-// Ink, rule lines and text stay vector; PDF pages are drawn as sharp pictures (300 dpi).
+// Ink, rule lines and text stay vector. Saving as PDF keeps the PDF pages vector too: the writing is drawn on
+// its own and qpdf puts the source pages under it. On paper they are drawn as sharp pictures (300 dpi).
 #include "canvas/pageview.h"
 #include <QAbstractTextDocumentLayout>
 #include <QPainter>
 #include <QTextBlock>
 #include <QPrinter>
+#include <QRegion>
 #include <QSet>
+#include <QTemporaryDir>
 #include <cmath>
+#ifdef SN_QPDF
+#include <qpdf/QPDF.hh>
+#include <qpdf/QPDFPageDocumentHelper.hh>
+#include <qpdf/QPDFPageObjectHelper.hh>
+#include <qpdf/QPDFWriter.hh>
+#include <map>
+#include <memory>
+#endif
 
 namespace sn {
 
@@ -38,8 +49,11 @@ static QList<Cell> exportCells(const PageView &v, const QList<PdfRect> &pdfs, co
     return out;
 }
 
-void printPage(Library *lib, const PageView &v, QPrinter &printer) {
-    Q_UNUSED(lib);
+/// Where a source PDF page goes on an output sheet, in fractions of the sheet (origin top-left).
+struct Under { int sheet; QString file; int index; QRectF at, clip; };
+
+/// Paints the sheets. With `under`, PDF pages are left out and noted there instead.
+static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *under) {
     const PageData &d = v.data();
     const QList<PdfRect> pdfs = pdfRects(d.pdfs, v.isPdfPage());
 
@@ -81,21 +95,40 @@ void printPage(Library *lib, const PageView &v, QPrinter &printer) {
     }
 
     QPainter g;
-    if (!g.begin(&printer)) return;
+    if (!g.begin(&printer)) return false;
     for (int i = from; i <= to; ++i) {
         const Cell &cell = cells[i];
         if (i > from) printer.newPage();
         g.save();
         const QRectF paper = printer.pageLayout().fullRectPixels(printer.resolution());
         const double k = std::min(paper.width() / cell.area.width(), paper.height() / cell.area.height());
-        g.translate((paper.width() - cell.area.width() * k) / 2, (paper.height() - cell.area.height() * k) / 2);
+        const QPointF origin((paper.width() - cell.area.width() * k) / 2, (paper.height() - cell.area.height() * k) / 2);
+        g.translate(origin);
         g.scale(k, k);
         g.translate(-cell.area.topLeft());
         g.setClipRect(cell.area);
         g.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
-        if (!cell.pdf) paintRules(g, cell.area, v.paper(), true);
+        if (!cell.pdf) {
+            g.save();
+            if (under) { // nothing of ours may cover the source page that goes underneath
+                QRegion keep(cell.area.toAlignedRect());
+                for (const PdfRect &r : pdfs) keep -= r.rect.toAlignedRect();
+                g.setClipRegion(keep, Qt::IntersectClip);
+            }
+            paintRules(g, cell.area, v.paper(), true);
+            g.restore();
+        }
         for (const PdfRect &r : pdfs) {
             if (!r.rect.intersects(cell.area)) continue;
+            if (under) {
+                auto onSheet = [&](const QRectF &s) {
+                    return QRectF((origin.x() + (s.x() - cell.area.x()) * k) / paper.width(),
+                                  (origin.y() + (s.y() - cell.area.y()) * k) / paper.height(),
+                                  s.width() * k / paper.width(), s.height() * k / paper.height());
+                };
+                under->append({i - from, r.file, r.index, onSheet(r.rect), onSheet(cell.area)});
+                continue;
+            }
             const QSize size((r.points * (300.0 / 72)).toSize());
             const QImage img = PdfStore::get().renderNow(r.file, r.index, size);
             g.fillRect(r.rect, Qt::white);
@@ -131,7 +164,78 @@ void printPage(Library *lib, const PageView &v, QPrinter &printer) {
         ink(false);
         g.restore();
     }
-    g.end();
+    return g.end();
+}
+
+#ifdef SN_QPDF
+/// The sheets of `overlay` with the source PDF pages placed under their writing.
+static void compose(Library *lib, const QString &overlay, const QList<Under> &under, const QString &out) {
+    std::map<QString, std::unique_ptr<QPDF>> sources; // must live until the file is written
+    QPDF pdf;
+    pdf.processFile(overlay.toUtf8().constData());
+    auto sheets = QPDFPageDocumentHelper(pdf).getAllPages();
+    for (int s = 0; s < int(sheets.size()); ++s) {
+        QPDFPageObjectHelper sheet = sheets[size_t(s)];
+        const auto box = sheet.getAttribute("/MediaBox", false).getArrayAsRectangle();
+        const double w = box.urx - box.llx, h = box.ury - box.lly;
+        auto rect = [&](const QRectF &f) { // PDF counts from the bottom
+            return QPDFObjectHandle::Rectangle(box.llx + f.left() * w, box.ury - f.bottom() * h,
+                                               box.llx + f.right() * w, box.ury - f.top() * h);
+        };
+        QPDFObjectHandle resources = sheet.getAttribute("/Resources", true);
+        std::string content;
+        for (const Under &u : under) {
+            if (u.sheet != s) continue;
+            auto &src = sources[u.file];
+            if (!src) {
+                src = std::make_unique<QPDF>();
+                src->processFile(lib->filePath(u.file).toUtf8().constData());
+                QPDFPageDocumentHelper(*src).flattenAnnotations();
+            }
+            const auto pages = QPDFPageDocumentHelper(*src).getAllPages();
+            if (u.index < 0 || u.index >= int(pages.size())) continue;
+            QPDFPageObjectHelper page = pages[size_t(u.index)];
+            QPDFObjectHandle form = pdf.copyForeignObject(page.getFormXObjectForPage());
+            int n = 1;
+            const std::string name = resources.getUniqueResourceName("/SnPdf", n);
+            const auto c = rect(u.clip);
+            const QString clip = QString("q %1 %2 %3 %4 re W n\n").arg(c.llx).arg(c.lly).arg(c.urx - c.llx).arg(c.ury - c.lly);
+            content += clip.toStdString() + sheet.placeFormXObject(form, name, rect(u.at), true, true, true) + "Q\n";
+            QPDFObjectHandle one = QPDFObjectHandle::newDictionary();
+            QPDFObjectHandle xobjects = QPDFObjectHandle::newDictionary();
+            xobjects.replaceKey(name, form);
+            one.replaceKey("/XObject", xobjects);
+            resources.mergeResources(one);
+        }
+        if (!content.empty()) sheet.addPageContents(pdf.newStream(content), true);
+    }
+    QPDFWriter writer(pdf, out.toUtf8().constData());
+    writer.write();
+}
+#endif
+
+void printPage(Library *lib, const PageView &v, QPrinter &printer) {
+#ifdef SN_QPDF
+    const QString out = printer.outputFileName();
+    if (printer.outputFormat() == QPrinter::PdfFormat && !out.isEmpty() && !v.data().pdfs.isEmpty()) {
+        QTemporaryDir tmp;
+        QList<Under> under;
+        printer.setOutputFileName(tmp.filePath("writing.pdf"));
+        const bool painted = paintSheets(v, printer, &under);
+        printer.setOutputFileName(out);
+        if (painted) {
+            try {
+                compose(lib, tmp.filePath("writing.pdf"), under, out);
+                return;
+            } catch (const std::exception &e) {
+                qWarning("vector export failed, drawing the PDF pages as pictures: %s", e.what());
+            }
+        }
+    }
+#else
+    Q_UNUSED(lib);
+#endif
+    paintSheets(v, printer, nullptr);
 }
 
 } // namespace sn

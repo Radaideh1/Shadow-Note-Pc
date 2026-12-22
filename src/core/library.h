@@ -9,7 +9,10 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
+#include <atomic>
+#include <memory>
 
 namespace sn {
 
@@ -81,6 +84,8 @@ public:
 
     int liveCount(const QString &type) const;
     void flushConfig();
+    /// Waits until every page is on disk (a write that failed is tried once more). False if one still is not.
+    bool flush();
 
     // --- backups (the web app's backup format) ---
     bool exportBackup(const QString &path, QString *error = nullptr) const;
@@ -97,12 +102,15 @@ signals:
     void fileArrived(const QString &id);
     /// The tree (names, order, colours…) changed, whoever did it.
     void treeChanged();
+    /// A page could not be written; it stays in memory and is tried again on the next save and on quit.
+    void writeFailed(const QString &id);
 
 private:
     struct Stamp { qint64 rev = 0; double updatedAt = 0; QString dev; };
     const QHash<QString, Stamp> &index(Kind k) const { return k == Kind::Item ? m_itemIdx : m_docIdx; }
     QHash<QString, Stamp> &index(Kind k) { return k == Kind::Item ? m_itemIdx : m_docIdx; }
-    bool store(Kind k, const QJsonObject &rec);
+    /// `background`: encode and write on the writer thread (pages saved while you work).
+    bool store(Kind k, const QJsonObject &rec, bool background = false);
     QString recPath(Kind k, const QString &id) const;
     void scheduleConfig() { if (!m_cfgTimer.isActive()) m_cfgTimer.start(); }
 
@@ -115,6 +123,14 @@ private:
     mutable QStringList m_cacheOrder;
     QStringList m_problems;
     QTimer m_cfgTimer;
+
+    struct Pending {
+        QJsonObject rec;
+        qint64 rev;
+        std::shared_ptr<std::atomic<int>> state; // 0 waiting, 1 written, 2 failed
+    };
+    QHash<QString, Pending> m_pending; // pages not yet known to be on disk
+    QThreadPool m_writer;              // one thread, so writes keep their order
 };
 
 } // namespace sn

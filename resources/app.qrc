@@ -1,6 +1,12 @@
 <RCC>
   <qresource prefix="/">
     <file>templates.json</file>
+    <file>fonts/IBMPlexSansArabic-Regular.ttf</file>
+    <file>fonts/IBMPlexSansArabic-Medium.ttf</file>
+    <file>fonts/IBMPlexSansArabic-SemiBold.ttf</file>
+    <file>fonts/IBMPlexSansArabic-Bold.ttf</file>
+    <file>fonts/NotoNaskhArabic.ttf</file>
+    <file>fonts/JetBrainsMono.ttf</file>
     <file>icons/AppIcon.png</file>
     <file>icons/Cover.png</file>
     <file>icons/IconBag.png</file>

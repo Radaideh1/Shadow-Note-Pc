@@ -16,7 +16,7 @@ A note-taking app for Windows and Linux that is also the sync server for the iPa
 
 ## البناء على Windows
 
-يلزم Visual Studio 2022 (C++) و Qt 6.8 مع الوحدتين `qtwebsockets` و `qtpdf`.
+يلزم Visual Studio 2022 (C++) و Qt 6.8 مع الوحدتين `qtwebsockets` و `qtpdf`، و[qpdf 12](https://github.com/qpdf/qpdf/releases) (ملف `msvc64.zip` مفكوكاً في `C:\qpdf`) لتبقى صفحات PDF متجهة عند التصدير.
 
 ```powershell
 .\build.ps1 -Deploy
@@ -25,6 +25,8 @@ A note-taking app for Windows and Linux that is also the sync server for the iPa
 البرنامج يظهر في `dist\ShadowNote.exe`. إذا كان Qt في مكان آخر مرّر `-Qt <المسار>`.
 
 ## Linux
+
+البناء التلقائي في GitHub Actions يُنتج ملف `ShadowNote-x86_64.AppImage`. للبناء يدوياً (مع `libqpdf-dev`):
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/path/to/Qt/6.8.3/gcc_64
@@ -65,4 +67,4 @@ node tests\sync_test.mjs build\Release\snserve.exe
 
 ## الخطوط
 
-يستخدم Segoe UI افتراضياً. أي ملف TTF/OTF تضعه في مجلد `fonts` بجانب البرنامج يُحمّل (مثل IBM Plex Sans Arabic).
+IBM Plex Sans Arabic و Noto Naskh Arabic و JetBrains Mono مضمّنة في البرنامج (رخصة OFL، النصوص في `resources/fonts`). أي ملف TTF/OTF في مجلد `fonts` بجانب البرنامج يُحمّل أيضاً.

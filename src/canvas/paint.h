@@ -8,6 +8,7 @@
 #include <QPdfDocument>
 #include <QPdfPageRenderer>
 #include <QSet>
+#include <QThreadPool>
 
 namespace sn {
 
@@ -37,7 +38,9 @@ class PdfStore : public QObject {
     Q_OBJECT
 public:
     static PdfStore &get();
-    void setFolder(const QString &filesDir) { m_dir = filesDir; }
+    /// Where the PDF files are, and where drawn pages are kept between runs.
+    void setFolder(const QString &filesDir);
+    QString cacheFolder() const { return m_disk; }
     /// The best picture we have now; a sharper one is requested if needed.
     QImage page(const QString &file, int index, int width);
     /// Rendered at once (export and print).
@@ -51,6 +54,12 @@ signals:
 private:
     struct Doc { QPdfDocument *doc = nullptr; QPdfPageRenderer *renderer = nullptr; QHash<quint64, QPair<int, int>> pending; };
     Doc *open(const QString &file);
+    void render(const QString &file, int index, int width);
+    void keep(const QString &file, int index, const QImage &img);
+    QString diskPath(const QString &file, int index, int width) const;
+    QString m_disk;
+    QHash<QString, int> m_widths; // the width asked of the renderer, for the name on disk
+    QThreadPool m_io;
     QString m_dir;
     QHash<QString, Doc> m_docs;
     QHash<QString, QImage> m_cache; // "file/page"
