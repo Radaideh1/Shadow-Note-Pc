@@ -175,8 +175,11 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
 /// The sheets of `overlay` with the source PDF pages placed under their writing.
 static void compose(Library *lib, const QString &overlay, const QList<Under> &under, const QString &out) {
     std::map<QString, std::unique_ptr<QPDF>> sources; // must live until the file is written
+    // qpdf keeps the pointers it is given for file names, so the bytes must stay alive too
+    const QByteArray overlayName = overlay.toUtf8(), outName = out.toUtf8();
+    std::map<QString, QByteArray> sourceNames;
     QPDF pdf;
-    pdf.processFile(overlay.toUtf8().constData());
+    pdf.processFile(overlayName.constData());
     auto sheets = QPDFPageDocumentHelper(pdf).getAllPages();
     for (int s = 0; s < int(sheets.size()); ++s) {
         QPDFPageObjectHelper sheet = sheets[size_t(s)];
@@ -193,7 +196,7 @@ static void compose(Library *lib, const QString &overlay, const QList<Under> &un
             auto &src = sources[u.file];
             if (!src) {
                 src = std::make_unique<QPDF>();
-                src->processFile(lib->filePath(u.file).toUtf8().constData());
+                src->processFile((sourceNames[u.file] = lib->filePath(u.file).toUtf8()).constData());
                 QPDFPageDocumentHelper(*src).flattenAnnotations();
             }
             const auto pages = QPDFPageDocumentHelper(*src).getAllPages();
@@ -213,7 +216,7 @@ static void compose(Library *lib, const QString &overlay, const QList<Under> &un
         }
         if (!content.empty()) sheet.addPageContents(QPDFObjectHandle::newStream(&pdf, content), true); // also in qpdf 10
     }
-    QPDFWriter writer(pdf, out.toUtf8().constData());
+    QPDFWriter writer(pdf, outName.constData());
     writer.write();
 }
 #endif

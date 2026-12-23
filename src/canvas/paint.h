@@ -9,6 +9,8 @@
 #include <QPdfPageRenderer>
 #include <QSet>
 #include <QThreadPool>
+#include <functional>
+#include <memory>
 
 namespace sn {
 
@@ -32,7 +34,19 @@ QRectF imageRect(const QJsonObject &o); // bounding box, rotation included
 
 /// Rule lines (and margin) inside `area`.
 void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, bool printing);
-/// A picture or template, rotated as stored. `light`: the page is light (templates turn dark).
+struct Picture; // a decoded picture or template
+/// The decoded form of a picture record, shared and held to a budget. `light`: the page is light (templates turn dark).
+/// Read in full, at once: for printing and for small copies.
+std::shared_ptr<Picture> loadPicture(const QJsonObject &o, bool light, bool cache = true);
+/// The same for the screen, where a photo is read only as large as it is shown: see sharpen().
+std::shared_ptr<Picture> screenPicture(const QJsonObject &o, bool light);
+/// Sees to it that `picture` is sharp enough to be shown `pixels` wide. A large one is read on another
+/// thread; `ready` is then called, unless `context` is gone.
+void sharpen(const std::shared_ptr<Picture> &picture, const QJsonObject &o, int pixels, QObject *context,
+             const std::function<void()> &ready);
+void dropPictures(); // forget what was decoded (it is decoded again when next shown)
+/// A picture or template, rotated as stored.
+void paintImage(QPainter &g, const QJsonObject &o, Picture *picture);
 void paintImage(QPainter &g, const QJsonObject &o, bool light);
 /// Pixel size of a data-URL picture.
 QByteArray dataUrlBytes(const QString &src, QString *mime = nullptr);
@@ -51,12 +65,13 @@ public:
     QImage renderNow(const QString &file, int index, const QSize &size);
     QList<QSizeF> pageSizes(const QString &path);
     void forget(const QString &file);
+    void trim(); // let go of the drawn pages held in memory
 
 signals:
     void ready(const QString &file, int index);
 
 private:
-    struct Doc { QPdfDocument *doc = nullptr; QPdfPageRenderer *renderer = nullptr; QHash<quint64, QPair<int, int>> pending; };
+    struct Doc { QPdfDocument *doc = nullptr; QPdfPageRenderer *renderer = nullptr; };
     Doc *open(const QString &file);
     void render(const QString &file, int index, int width);
     void keep(const QString &file, int index, const QImage &img);
@@ -65,7 +80,9 @@ private:
     QHash<QString, int> m_widths; // the width asked of the renderer, for the name on disk
     QThreadPool m_io;
     QString m_dir;
-    QHash<QString, Doc> m_docs;
+    QHash<QString, Doc> m_docs;   // a few open at a time
+    QStringList m_docOrder;       // least recently used first
+    QSet<QString> m_broken;       // files and "file/page" that can not be drawn: not tried again
     QHash<QString, QImage> m_cache; // "file/page"
     QStringList m_order;
     QSet<QString> m_waiting;

@@ -1,4 +1,5 @@
 #include "library.h"
+#include "parallel.h"
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
@@ -7,6 +8,7 @@
 #include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QThread>
 #include <algorithm>
 
 namespace sn {
@@ -35,10 +37,15 @@ bool isNewer(const QJsonObject &a, double bUpdatedAt, const QString &bDev) {
 }
 
 bool writeAtomic(const QString &path, const QByteArray &bytes) {
-    QSaveFile f(path);
-    if (!f.open(QIODevice::WriteOnly)) return false;
-    if (f.write(bytes) != bytes.size()) { f.cancelWriting(); return false; }
-    return f.commit();
+    // the file may be held for a moment (our own backup reading it, a virus scanner): try again
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        if (attempt) QThread::msleep(30);
+        QSaveFile f(path);
+        if (!f.open(QIODevice::WriteOnly)) continue;
+        if (f.write(bytes) != bytes.size()) { f.cancelWriting(); continue; }
+        if (f.commit()) return true;
+    }
+    return false;
 }
 
 QJsonObject defaultPaper() {
@@ -59,12 +66,16 @@ static QJsonObject readObject(const QString &path, bool *ok = nullptr) {
 
 Library::Library(QObject *parent) : QObject(parent) {
     m_writer.setMaxThreadCount(1);
+    m_backup.setMaxThreadCount(1);
+    m_backup.setThreadPriority(QThread::LowPriority);
     m_cfgTimer.setSingleShot(true);
     m_cfgTimer.setInterval(300);
     connect(&m_cfgTimer, &QTimer::timeout, this, &Library::flushConfig);
 }
 
 Library::~Library() {
+    m_stopBackup = true; // an unfinished backup is dropped, and made at the next start
+    m_backup.waitForDone();
     flush();
     if (m_cfgTimer.isActive()) flushConfig();
 }
@@ -74,20 +85,44 @@ static QString makeCode() {
     return QStringLiteral("%1-%2").arg(part()).arg(part());
 }
 
-static QByteArray wrapped(qint64 rev, const QJsonObject &rec) {
-    return QJsonDocument(QJsonObject{{"rev", rev}, {"rec", rec}}).toJson(QJsonDocument::Compact);
+static QByteArray compact(const QJsonObject &o) { return QJsonDocument(o).toJson(QJsonDocument::Compact); }
+
+static QByteArray wrapped(qint64 rev, const QByteArray &rec) {
+    return "{\"rec\":" + rec + ",\"rev\":" + QByteArray::number(rev) + '}';
+}
+
+// The record inside a stored file, as the text it already is. Written {"rec":…,"rev":n} here, and
+// {"rev":n,"rec":…} by the Node server; anything else is read as JSON.
+static QByteArray recordIn(const QByteArray &file) {
+    auto digits = [&](qsizetype from, qsizetype to) {
+        if (from >= to) return false;
+        for (qsizetype i = from; i < to; ++i)
+            if (file[i] < '0' || file[i] > '9') return false;
+        return true;
+    };
+    if (file.startsWith("{\"rec\":{") && file.endsWith('}')) {
+        const qsizetype end = file.lastIndexOf(",\"rev\":");
+        if (end > 7 && digits(end + 7, file.size() - 1) && file[end - 1] == '}') return file.mid(7, end - 7);
+    } else if (file.startsWith("{\"rev\":") && file.endsWith("}}")) {
+        const qsizetype at = file.indexOf(",\"rec\":{");
+        if (digits(7, at)) return file.mid(at + 7, file.size() - at - 8);
+    }
+    const QJsonObject rec = QJsonDocument::fromJson(file).object().value("rec").toObject();
+    return rec.isEmpty() ? QByteArray() : compact(rec);
 }
 
 bool Library::flush() {
     m_writer.waitForDone();
     for (auto it = m_pending.begin(); it != m_pending.end();) {
-        if (it->state->load() == 1 || writeAtomic(recPath(Kind::Doc, it.key()), wrapped(it->rev, it->rec))) it = m_pending.erase(it);
+        if (it->state->load() == 1 || writeAtomic(recPath(Kind::Doc, it.key()), wrapped(it->rev, compact(it->rec)))) it = m_pending.erase(it);
         else ++it;
     }
     return m_pending.isEmpty();
 }
 
 bool Library::open(const QString &dir, QString *error) {
+    m_stopBackup = true;
+    m_backup.waitForDone();
     flush();
     QDir d(dir);
     for (const char *sub : {"items", "docs", "files"}) {
@@ -98,26 +133,36 @@ bool Library::open(const QString &dir, QString *error) {
     }
     m_dir = d.absolutePath();
     m_items.clear(); m_itemIdx.clear(); m_docIdx.clear(); m_files.clear();
-    m_docCache.clear(); m_cacheOrder.clear(); m_problems.clear();
+    trimCache(); m_problems.clear();
 
     const QJsonObject cfg = readObject(m_dir + "/config.json");
     m_code = cfg.value("code").toString();
     m_rev = qint64(cfg.value("rev").toDouble());
     if (m_code.isEmpty()) m_code = makeCode();
 
+    // reading is shared between the cores: it is what starting up waits for
+    struct Read { QString id; Stamp stamp; QJsonObject rec; bool ok = false; };
     for (Kind k : {Kind::Item, Kind::Doc}) {
         const QString sub = m_dir + (k == Kind::Item ? "/items" : "/docs");
         const auto names = QDir(sub).entryList({"*.json"}, QDir::Files);
-        for (const QString &name : names) {
+        QList<Read> read(names.size());
+        Read *slot = read.data();
+        parallelFor(names.size(), [&](qsizetype i) {
             bool ok = false;
-            const QJsonObject wrap = readObject(sub + '/' + name, &ok);
+            const QJsonObject wrap = readObject(sub + '/' + names.at(i), &ok);
             const QJsonObject rec = wrap.value("rec").toObject();
-            const QString id = rec.value("id").toString();
-            if (!ok || !isSafeId(id)) { m_problems << sub + '/' + name; continue; }
-            const qint64 rev = qint64(wrap.value("rev").toDouble());
-            index(k).insert(id, {rev, rec.value("updatedAt").toDouble(), rec.value("dev").toString()});
-            if (k == Kind::Item) m_items.insert(id, rec);
-            m_rev = std::max(m_rev, rev);
+            Read &r = slot[i];
+            r.id = rec.value("id").toString();
+            r.ok = ok && isSafeId(r.id);
+            r.stamp = {qint64(wrap.value("rev").toDouble()), rec.value("updatedAt").toDouble(), rec.value("dev").toString()};
+            if (k == Kind::Item) r.rec = rec; // pages are not kept, only when and by whom they changed
+        });
+        for (qsizetype i = 0; i < read.size(); ++i) {
+            const Read &r = read.at(i);
+            if (!r.ok) { m_problems << sub + '/' + names.at(i); continue; }
+            index(k).insert(r.id, r.stamp);
+            if (k == Kind::Item) m_items.insert(r.id, r.rec);
+            m_rev = std::max(m_rev, r.stamp.rev);
         }
     }
     const auto metas = QDir(m_dir + "/files").entryList({"*.json"}, QDir::Files);
@@ -149,20 +194,58 @@ QString Library::recPath(Kind k, const QString &id) const {
     return m_dir + (k == Kind::Item ? "/items/" : "/docs/") + id + ".json";
 }
 
-QJsonObject Library::doc(const QString &id) const {
+QJsonObject Library::doc(const QString &id, bool keep) const {
     if (const auto p = m_pending.constFind(id); p != m_pending.constEnd()) return p->rec;
-    auto it = m_docCache.constFind(id);
-    if (it != m_docCache.constEnd()) return it.value();
+    if (const auto it = m_docCache.constFind(id); it != m_docCache.constEnd()) {
+        const QJsonObject rec = it->rec;
+        m_cacheOrder.removeOne(id);
+        m_cacheOrder << id;
+        return rec;
+    }
     if (!m_docIdx.contains(id)) return {};
-    const QJsonObject rec = readObject(recPath(Kind::Doc, id)).value("rec").toObject();
+    QFile f(recPath(Kind::Doc, id));
+    if (!f.open(QIODevice::ReadOnly)) return {};
+    const QByteArray bytes = f.readAll();
+    const QJsonObject rec = QJsonDocument::fromJson(bytes).object().value("rec").toObject();
     if (rec.isEmpty()) return {};
-    m_docCache.insert(id, rec);
-    m_cacheOrder << id;
-    while (m_cacheOrder.size() > 8) m_docCache.remove(m_cacheOrder.takeFirst());
+    if (keep) remember(id, rec, bytes.size());
     return rec;
 }
 
-bool Library::store(Kind k, const QJsonObject &rec, bool background) {
+QByteArray Library::docJson(const QString &id) const {
+    // still on its way to the disk (or it failed to get there): the copy in memory is the newer one
+    if (const auto p = m_pending.constFind(id); p != m_pending.constEnd() && p->state->load() != 1) return compact(p->rec);
+    if (!m_docIdx.contains(id)) return {};
+    QFile f(recPath(Kind::Doc, id));
+    return f.open(QIODevice::ReadOnly) ? recordIn(f.readAll()) : QByteArray();
+}
+
+qint64 Library::docSize(const QString &id) const { return QFileInfo(recPath(Kind::Doc, id)).size(); }
+
+void Library::remember(const QString &id, const QJsonObject &rec, qsizetype bytes) const {
+    forget(id);
+    m_docCache.insert(id, {rec, bytes});
+    m_cacheOrder << id;
+    m_cacheBytes += bytes;
+    // the newest always stays, however large
+    while (m_cacheOrder.size() > 1 && (m_cacheOrder.size() > 8 || m_cacheBytes > 24 * 1024 * 1024)) forget(QString(m_cacheOrder.first()));
+}
+
+void Library::forget(const QString &id) const {
+    const auto it = m_docCache.constFind(id);
+    if (it == m_docCache.constEnd()) return;
+    m_cacheBytes -= it->bytes;
+    m_docCache.remove(id);
+    m_cacheOrder.removeOne(id);
+}
+
+void Library::trimCache() {
+    m_docCache.clear();
+    m_cacheOrder.clear();
+    m_cacheBytes = 0;
+}
+
+bool Library::store(Kind k, const QJsonObject &rec, bool background, const QByteArray &json) {
     const QString id = rec.value("id").toString();
     const qint64 rev = m_rev + 1;
     if (k == Kind::Doc && background) {
@@ -170,7 +253,7 @@ bool Library::store(Kind k, const QJsonObject &rec, bool background) {
         m_pending.insert(id, {rec, rev, state});
         const QString path = recPath(k, id);
         m_writer.start([this, path, id, rev, rec, state] {
-            const bool ok = writeAtomic(path, wrapped(rev, rec));
+            const bool ok = writeAtomic(path, wrapped(rev, compact(rec)));
             state->store(ok ? 1 : 2);
             QMetaObject::invokeMethod(this, [this, id, state, ok] {
                 const auto p = m_pending.constFind(id);
@@ -182,19 +265,14 @@ bool Library::store(Kind k, const QJsonObject &rec, bool background) {
     } else {
         // an older copy still on its way must not land on top of this one
         if (k == Kind::Doc && m_pending.contains(id)) m_writer.waitForDone();
-        if (!writeAtomic(recPath(k, id), wrapped(rev, rec))) return false;
+        const QByteArray text = json.isEmpty() ? compact(rec) : json;
+        if (!writeAtomic(recPath(k, id), wrapped(rev, text))) return false;
         if (k == Kind::Doc) m_pending.remove(id);
     }
     m_rev = rev;
     index(k).insert(id, {rev, rec.value("updatedAt").toDouble(), rec.value("dev").toString()});
-    if (k == Kind::Item) {
-        m_items.insert(id, rec);
-    } else {
-        m_cacheOrder.removeAll(id);
-        m_cacheOrder << id;
-        m_docCache.insert(id, rec);
-        while (m_cacheOrder.size() > 8) m_docCache.remove(m_cacheOrder.takeFirst());
-    }
+    if (k == Kind::Item) m_items.insert(id, rec);
+    else forget(id); // read again if asked for; until written it is in m_pending
     scheduleConfig();
     return true;
 }
@@ -214,12 +292,12 @@ bool Library::saveLocal(Kind k, QJsonObject rec) {
     return true;
 }
 
-bool Library::saveRemote(Kind k, const QJsonObject &rec) {
+bool Library::saveRemote(Kind k, const QJsonObject &rec, const QByteArray &json) {
     const QString id = rec.value("id").toString();
     if (!isSafeId(id)) return false;
     const auto cur = index(k).constFind(id);
     if (cur != index(k).constEnd() && !isNewer(rec, cur->updatedAt, cur->dev)) return false;
-    if (!store(k, rec)) return false;
+    if (!store(k, rec, false, json)) return false;
     emit remoteChanged(k, id);
     if (k == Kind::Item) emit treeChanged();
     return true;
@@ -435,26 +513,75 @@ bool Library::addFile(const QString &id, const QString &name, const QString &typ
 
 // ---------------------------------------------------------------- backups
 
-bool Library::exportBackup(const QString &path, QString *error) const {
-    QJsonArray items, docs, files;
-    for (const QJsonObject &o : m_items) items << o;
+// Everything a backup holds, gathered on the window's thread. Records are shared, not copied, and
+// pages and PDFs are read one at a time while writing.
+struct BackupJob {
+    QString path;
+    QJsonObject head;
+    QList<QJsonObject> items;
+    QList<QPair<QString, QJsonObject>> docs;  // the file, or the record itself while it is not written yet
+    QList<QPair<QString, QJsonObject>> files; // the file and its description
+};
+
+static bool writeBackup(const BackupJob &job, const std::atomic<bool> &stop) {
+    QSaveFile out(job.path);
+    if (!out.open(QIODevice::WriteOnly)) return false;
+    auto open = [](QByteArray object) { object.chop(1); return object; }; // without its closing brace
+    out.write(open(compact(job.head)) + ",\"items\":[");
+    for (qsizetype i = 0; i < job.items.size(); ++i) out.write((i ? "," : "") + compact(job.items.at(i)));
+    out.write("],\"docs\":[");
+    bool first = true;
+    for (const auto &d : job.docs) {
+        if (stop) return false; // nothing is kept of an unfinished one
+        QByteArray json;
+        if (!d.second.isEmpty()) json = compact(d.second);
+        else if (QFile f(d.first); f.open(QIODevice::ReadOnly)) json = recordIn(f.readAll());
+        if (json.isEmpty()) continue;
+        if (!first) out.write(",");
+        out.write(json);
+        first = false;
+    }
+    out.write("],\"files\":[");
+    first = true;
+    for (const auto &m : job.files) {
+        QFile f(m.first);
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        out.write((first ? "" : ",") + open(compact(m.second)) + ",\"data\":\"");
+        first = false;
+        while (!f.atEnd()) {
+            if (stop) return false;
+            const QByteArray part = f.read(3 * 256 * 1024); // thirds join up into one base64 text
+            if (part.isEmpty()) return false;
+            out.write(part.toBase64());
+        }
+        out.write("\"}");
+    }
+    out.write("],\"settings\":{}}");
+    return out.commit();
+}
+
+BackupJob Library::backupJob(const QString &path) const {
+    BackupJob job;
+    job.path = path;
+    job.head = {{"app", "satchel-notes"}, {"v", 2},
+                {"at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)}, {"device", m_device}};
+    job.items = m_items.values();
     for (auto it = m_docIdx.constBegin(); it != m_docIdx.constEnd(); ++it) {
-        const QJsonObject d = readObject(recPath(Kind::Doc, it.key())).value("rec").toObject();
-        if (!d.isEmpty()) docs << d;
+        const auto p = m_pending.constFind(it.key());
+        const bool waiting = p != m_pending.constEnd() && p->state->load() != 1;
+        job.docs << qMakePair(recPath(Kind::Doc, it.key()), waiting ? p->rec : QJsonObject());
     }
     for (auto it = m_files.constBegin(); it != m_files.constEnd(); ++it) {
-        QFile f(filePath(it.key()));
-        if (!f.open(QIODevice::ReadOnly)) continue;
         QJsonObject m = fileMeta(it.key());
         m.remove("size");
-        m.insert("data", QString::fromLatin1(f.readAll().toBase64()));
-        files << m;
+        job.files << qMakePair(filePath(it.key()), m);
     }
-    const QJsonObject root{{"app", "satchel-notes"}, {"v", 2},
-                           {"at", QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs)},
-                           {"device", m_device}, {"items", items}, {"docs", docs}, {"files", files},
-                           {"settings", QJsonObject()}};
-    if (writeAtomic(path, QJsonDocument(root).toJson(QJsonDocument::Compact))) return true;
+    return job;
+}
+
+bool Library::exportBackup(const QString &path, QString *error) const {
+    const std::atomic<bool> never{false};
+    if (writeBackup(backupJob(path), never)) return true;
     if (error) *error = QStringLiteral("Could not write %1").arg(path);
     return false;
 }
@@ -505,15 +632,22 @@ bool Library::importBackup(const QString &path, int *restored, QString *error) {
     return true;
 }
 
-void Library::autoBackup(int keep) const {
-    if (m_items.isEmpty()) return;
+void Library::autoBackup(int keep) {
+    if (m_items.isEmpty() || m_backup.activeThreadCount()) return;
     QDir d(m_dir);
     d.mkpath("backups");
     d.cd("backups");
     const QString name = "shadow-note-backup-" + QDate::currentDate().toString("yyyy-MM-dd") + ".json";
-    if (!d.exists(name)) exportBackup(d.filePath(name));
-    QStringList all = d.entryList({"shadow-note-backup-*.json"}, QDir::Files, QDir::Name);
-    while (all.size() > keep) d.remove(all.takeFirst());
+    auto prune = [folder = d.path(), keep] {
+        QDir dir(folder);
+        QStringList all = dir.entryList({"shadow-note-backup-*.json"}, QDir::Files, QDir::Name);
+        while (all.size() > keep) dir.remove(all.takeFirst());
+    };
+    if (d.exists(name)) { prune(); return; }
+    m_stopBackup = false;
+    m_backup.start([this, prune, job = backupJob(d.filePath(name))] {
+        if (writeBackup(job, m_stopBackup)) prune();
+    });
 }
 
 } // namespace sn

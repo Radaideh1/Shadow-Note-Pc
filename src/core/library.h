@@ -24,6 +24,7 @@ double nowMs();
 /// Which of two copies of the same record wins (same rule on every version).
 bool isNewer(const QJsonObject &a, double bUpdatedAt, const QString &bDev);
 bool writeAtomic(const QString &path, const QByteArray &bytes);
+struct BackupJob;
 QJsonObject defaultPaper();
 
 class Library : public QObject {
@@ -47,14 +48,20 @@ public:
     // --- records ---
     bool has(Kind k, const QString &id) const { return index(k).contains(id); }
     QJsonObject item(const QString &id) const { return m_items.value(id); }
-    QJsonObject doc(const QString &id) const;
+    /// `keep`: hold on to it for next time (not wanted when every page is gone through once).
+    QJsonObject doc(const QString &id, bool keep = true) const;
+    /// A page as JSON text: copied from its file as it is, without building it in memory.
+    QByteArray docJson(const QString &id) const;
+    qint64 docSize(const QString &id) const; // on disk, to size messages by
+    void trimCache();                        // forget the pages kept at hand
     double updatedAt(Kind k, const QString &id) const { return index(k).value(id).updatedAt; }
     QStringList idsChangedSince(Kind k, qint64 since) const;
     QStringList ids(Kind k) const { return index(k).keys(); }
     /// A change made on this PC: stamped with the time and this device, stored and announced.
     bool saveLocal(Kind k, QJsonObject rec);
     /// A record from another device: stored only if newer than ours.
-    bool saveRemote(Kind k, const QJsonObject &rec);
+    /// `json`: the record already written out as text, if the caller has it.
+    bool saveRemote(Kind k, const QJsonObject &rec, const QByteArray &json = {});
 
     // --- tree ---
     QList<QJsonObject> children(const QString &parentId, const QStringList &types = {}) const;
@@ -90,8 +97,9 @@ public:
     // --- backups (the web app's backup format) ---
     bool exportBackup(const QString &path, QString *error = nullptr) const;
     bool importBackup(const QString &path, int *restored, QString *error = nullptr);
-    /// One dated backup a day in <dir>/backups, the last `keep` are kept.
-    void autoBackup(int keep = 14) const;
+    /// One dated backup a day in <dir>/backups, the last `keep` are kept. Written on another thread.
+    void autoBackup(int keep = 14);
+    void waitForBackup() { m_backup.waitForDone(); }
 
 signals:
     /// Stored on this PC by the user (to be sent to the other devices).
@@ -110,7 +118,10 @@ private:
     const QHash<QString, Stamp> &index(Kind k) const { return k == Kind::Item ? m_itemIdx : m_docIdx; }
     QHash<QString, Stamp> &index(Kind k) { return k == Kind::Item ? m_itemIdx : m_docIdx; }
     /// `background`: encode and write on the writer thread (pages saved while you work).
-    bool store(Kind k, const QJsonObject &rec, bool background = false);
+    bool store(Kind k, const QJsonObject &rec, bool background = false, const QByteArray &json = {});
+    BackupJob backupJob(const QString &path) const;
+    void remember(const QString &id, const QJsonObject &rec, qsizetype bytes) const;
+    void forget(const QString &id) const;
     QString recPath(Kind k, const QString &id) const;
     void scheduleConfig() { if (!m_cfgTimer.isActive()) m_cfgTimer.start(); }
 
@@ -119,8 +130,10 @@ private:
     QHash<QString, QJsonObject> m_items;
     QHash<QString, Stamp> m_itemIdx, m_docIdx;
     QHash<QString, QJsonObject> m_files; // includes rev
-    mutable QHash<QString, QJsonObject> m_docCache;
-    mutable QStringList m_cacheOrder;
+    struct Cached { QJsonObject rec; qsizetype bytes = 0; };
+    mutable QHash<QString, Cached> m_docCache; // pages read lately, up to a budget
+    mutable QStringList m_cacheOrder;          // least recently used first
+    mutable qsizetype m_cacheBytes = 0;
     QStringList m_problems;
     QTimer m_cfgTimer;
 
@@ -131,6 +144,8 @@ private:
     };
     QHash<QString, Pending> m_pending; // pages not yet known to be on disk
     QThreadPool m_writer;              // one thread, so writes keep their order
+    QThreadPool m_backup;
+    std::atomic<bool> m_stopBackup{false};
 };
 
 } // namespace sn

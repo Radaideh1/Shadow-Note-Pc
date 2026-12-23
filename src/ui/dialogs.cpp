@@ -9,6 +9,7 @@
 #include <QDate>
 #include <QDesktopServices>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFileDialog>
 #include <QFormLayout>
 #include <QGridLayout>
@@ -336,6 +337,17 @@ RecycleDialog::RecycleDialog(Library *lib, QWidget *parent) : QDialog(parent) {
     });
 }
 
+static QPixmap thumbnail(const QString &src, double w, double h, bool keep, bool light) {
+    QPixmap px(150, 110);
+    px.fill(light ? QColor("#ffffff") : QColor("#101012"));
+    QPainter g(&px);
+    const double k = std::min(140.0 / std::max(1.0, w), 100.0 / std::max(1.0, h));
+    QJsonObject o{{"x", 75 - w * k / 2}, {"y", 55 - h * k / 2}, {"w", w * k}, {"h", h * k}, {"src", src}, {"tpl", 1}};
+    if (keep) o.insert("keep", 1);
+    paintImage(g, o, loadPicture(o, light, false).get()); // read for this small copy only, not held on to
+    return px;
+}
+
 TemplatesDialog::TemplatesDialog(Library *lib, bool lightPage, QWidget *parent) : QDialog(parent) {
     setWindowTitle("Templates");
     resize(760, 560);
@@ -377,8 +389,29 @@ TemplatesDialog::TemplatesDialog(Library *lib, bool lightPage, QWidget *parent) 
                                               {"mine", "My templates"}, {"removed", "Removed"}};
     for (const auto &c : cats) cat->addItem(c.second, c.first);
 
+    // the drawings come a few at a time once the window is up, so that it opens at once
+    QPixmap empty(150, 110);
+    empty.fill(lightPage ? QColor("#ffffff") : QColor("#101012"));
+    const QIcon blank(empty);
+    constexpr int kDrawn = Qt::UserRole + 1;
+    auto *later = new QTimer(this);
+    later->setSingleShot(true);
+    connect(later, &QTimer::timeout, this, [=] {
+        QElapsedTimer busy;
+        busy.start();
+        for (int i = 0; i < list->count(); ++i) {
+            QListWidgetItem *it = list->item(i);
+            if (it->data(kDrawn).toBool()) continue;
+            const QVariantList d = it->data(Qt::UserRole).toList();
+            it->setIcon(QIcon(thumbnail(d[1].toString(), d[2].toDouble(), d[3].toDouble(), d[4].toBool(), lightPage)));
+            it->setData(kDrawn, true);
+            if (busy.elapsed() >= 12) { later->start(0); return; }
+        }
+    });
+
     auto fill = [=] {
         list->clear();
+        later->start(0);
         const QJsonObject doc = lib->doc("tpl-lib");
         QStringList hidden;
         for (const QJsonValue &v : doc.value("tl").toArray()) hidden << v.toString();
@@ -387,16 +420,7 @@ TemplatesDialog::TemplatesDialog(Library *lib, bool lightPage, QWidget *parent) 
                        bool keep, bool removed, bool mine) {
             if (want == "removed" ? !removed : removed || (!want.isEmpty() && want != c)) return;
             if (!q.isEmpty() && !name.contains(q, Qt::CaseInsensitive)) return;
-            QPixmap px(150, 110);
-            const bool light = lightPage;
-            px.fill(light ? QColor("#ffffff") : QColor("#101012"));
-            QPainter g(&px);
-            const double k = std::min(140.0 / std::max(1.0, w), 100.0 / std::max(1.0, h));
-            QJsonObject o{{"x", 75 - w * k / 2}, {"y", 55 - h * k / 2}, {"w", w * k}, {"h", h * k}, {"src", src}, {"tpl", 1}};
-            if (keep) o.insert("keep", 1);
-            paintImage(g, o, light);
-            g.end();
-            auto *it = new QListWidgetItem(QIcon(px), name, list);
+            auto *it = new QListWidgetItem(blank, name, list);
             it->setData(Qt::UserRole, QVariantList{id, src, w, h, keep, mine});
         };
         for (const QJsonValue &v : builtIn) {
@@ -484,7 +508,7 @@ SearchDialog::SearchDialog(Library *lib, QWidget *parent) : QDialog(parent) {
         const QString where = lib->path(id).join("  ›  ");
         index->append({id, {}, o.value("title").toString(), where});
         if (type == "book") continue;
-        for (const QJsonValue &v : lib->doc(id).value("blocks").toArray()) {
+        for (const QJsonValue &v : lib->doc(id, false).value("blocks").toArray()) {
             const QJsonObject b = v.toObject();
             const QString html = b.value("html").toString();
             static const QRegularExpression first("data-id=\"([A-Za-z0-9_-]+)\"");

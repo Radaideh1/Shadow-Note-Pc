@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMenu>
+#include <QPainter>
 #include <QShortcut>
 #include <QMouseEvent>
 #include <QTimer>
@@ -78,12 +79,24 @@ private:
     double m_from = 0;
 };
 
+// Groups and sections show whether they are open: a small mark at the end of the row, drawn, not typed.
+void Tree::drawRow(QPainter *g, const QStyleOptionViewItem &option, const QModelIndex &index) const {
+    QTreeWidget::drawRow(g, option, index);
+    const QVariant open = index.data(kOpen);
+    if (!open.isValid()) return;
+    const double x = option.rect.right() - 14, y = option.rect.center().y() + 0.5;
+    g->save();
+    g->setRenderHint(QPainter::Antialiasing);
+    g->setPen(QPen(QColor::fromRgb(Theme::get().p().mute), 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    g->drawPolyline(open.toBool() ? QPolygonF{{x - 4, y - 2}, {x, y + 2}, {x + 4, y - 2}} : QPolygonF{{x - 2, y - 4}, {x + 2, y}, {x - 2, y + 4}});
+    g->restore();
+}
+
 Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     m_row = new QHBoxLayout(this);
     m_row->setContentsMargins(0, 0, 0, 0);
     m_row->setSpacing(0);
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
-
     m_bags = column("bags", "Bags", &m_bagsHead, &m_bagsBox);
     m_books = column("books", "Books", &m_booksHead, &m_booksBox);
     m_sections = column("sections", "Sections", &m_sectionsHead, &m_sectionsBox);
@@ -273,7 +286,7 @@ void Panes::fill() {
             auto *i = row(m_books, parent, o, group ? "IconGroup" : "IconBook");
             if (group) {
                 const bool open = isOpen(o.value("id").toString());
-                i->setText(0, i->text(0) + (open ? "   ▾" : "   ▸"));
+                i->setData(0, Tree::kOpen, open);
                 QFont f = i->font(0);
                 f.setBold(true);
                 i->setFont(0, f);
@@ -291,7 +304,7 @@ void Panes::fill() {
         for (const QJsonObject &s : m_lib->children(m_book, {"section"})) {
             const QString sid = s.value("id").toString();
             auto *si = row(m_sections, nullptr, s, "IconSection");
-            si->setText(0, si->text(0) + (isOpen(sid) ? "   ▾" : "   ▸"));
+            si->setData(0, Tree::kOpen, isOpen(sid));
             QFont f = si->font(0);
             f.setBold(true);
             si->setFont(0, f);

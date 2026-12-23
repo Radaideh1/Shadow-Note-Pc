@@ -4,6 +4,10 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
+#include <QFontDatabase>
+#include <QGuiApplication>
+#include <QImageReader>
+#include <QPointer>
 #include <QSaveFile>
 #include <QStandardPaths>
 #include <QJsonArray>
@@ -11,6 +15,7 @@
 #include <QSvgRenderer>
 #include <QUrl>
 #include <QtMath>
+#include <algorithm>
 #include <cmath>
 
 namespace sn {
@@ -120,7 +125,7 @@ QByteArray dataUrlBytes(const QString &src, QString *mime) {
     if (comma < 0) return {};
     const QString head = src.mid(5, comma - 5);
     if (mime) *mime = head.section(';', 0, 0);
-    const QByteArray body = src.mid(comma + 1).toUtf8();
+    const QByteArray body = QStringView(src).mid(comma + 1).toLatin1(); // one copy of a large string, not two
     return head.contains("base64") ? QByteArray::fromBase64(body) : QByteArray::fromPercentEncoding(body);
 }
 
@@ -141,40 +146,157 @@ static QByteArray darkened(QByteArray svg) {
     return (out + s.mid(last)).toUtf8();
 }
 
+// The first font of a list that this computer has. Asking for one it has not got makes Qt look
+// through every installed font, which takes half a second the first time.
+static QString installedFont(const QString &list) {
+    for (QString name : list.split(',')) {
+        name = name.trimmed();
+        name.remove('"').remove('\'');
+        if (name == "sans-serif") name = "Arial";
+        else if (name == "serif") name = "Times New Roman";
+        else if (name == "monospace") name = "JetBrains Mono";
+        if (QFontDatabase::hasFamily(name)) return name;
+    }
+    return QFontDatabase::hasFamily("Arial") ? QString("Arial") : QGuiApplication::font().family();
+}
+
+// Templates ask for "Helvetica Neue, Helvetica, …": the drawing gets the one that is here.
+static QByteArray knownFonts(const QByteArray &svg) {
+    if (!svg.contains("font-family")) return svg;
+    static const QRegularExpression re("font-family=\"([^\"]*)|font-family='([^']*)|font-family\\s*:\\s*([^;\"}]*)");
+    const QString s = QString::fromUtf8(svg);
+    QString out;
+    qsizetype last = 0;
+    auto it = re.globalMatch(s);
+    while (it.hasNext()) {
+        const auto m = it.next();
+        const int value = m.capturedStart(1) >= 0 ? 1 : m.capturedStart(2) >= 0 ? 2 : 3;
+        out += s.mid(last, m.capturedStart(value) - last) + installedFont(m.captured(value));
+        last = m.capturedEnd(value);
+    }
+    return (out + s.mid(last)).toUtf8();
+}
+
 struct Picture {
     QImage img;
     std::unique_ptr<QSvgRenderer> svg;
+    qsizetype text = 0; // bytes of the drawing
+    int full = 0;       // width of the photo itself, known once it has been read
+    bool loading = false, broken = false;
+    QString key;        // where it is kept, if it is
+    QList<QPair<QPointer<QObject>, std::function<void()>>> waiting;
+    bool serves(int pixels) const { return svg || broken || (!img.isNull() && (img.width() >= full || img.width() >= pixels)); }
 };
 
-static Picture *picture(const QString &src, bool dark) {
-    static QCache<QString, Picture> cache(300 * 1024); // KB
-    const QString key = QString::number(qHash(src)) + ':' + QString::number(src.size()) + (dark ? "d" : "");
-    if (Picture *p = cache.object(key)) return p;
-    QString mime;
-    QByteArray bytes = dataUrlBytes(src, &mime);
-    auto p = new Picture;
-    if (mime.contains("svg")) {
-        p->svg = std::make_unique<QSvgRenderer>(dark ? darkened(bytes) : bytes);
-    } else {
-        p->img.loadFromData(bytes);
+static QCache<QString, std::shared_ptr<Picture>> &pictures() {
+    static QCache<QString, std::shared_ptr<Picture>> cache(96 * 1024); // KB
+    return cache;
+}
+
+void dropPictures() { pictures().clear(); }
+
+static void keepPicture(const std::shared_ptr<Picture> &p) {
+    // a drawing takes several times its text once read
+    const qsizetype cost = 1 + (p->svg ? 8 * p->text : p->img.sizeInBytes()) / 1024;
+    pictures().insert(p->key, new std::shared_ptr<Picture>(p), std::min<qsizetype>(cost, pictures().maxCost()));
+}
+
+struct Decoded {
+    QImage img;
+    int full = 0;
+};
+
+// A photo `pixels` wide or a little more: halves and quarters come straight out of a JPEG, fast and small.
+static Decoded decode(const QByteArray &bytes, int pixels) {
+    QBuffer buffer;
+    buffer.setData(bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer);
+    const QSize size = reader.size();
+    int part = 1;
+    while (size.isValid() && part < 8 && size.width() / (part * 2) >= pixels) part *= 2;
+    if (part > 1) reader.setScaledSize(size / part);
+    Decoded d{reader.read(), 0};
+    // the form the screen takes as it is, or every repaint would convert it
+    if (d.img.format() == QImage::Format_ARGB32) d.img.convertTo(QImage::Format_ARGB32_Premultiplied);
+    d.full = size.isValid() ? size.width() : d.img.width();
+    return d;
+}
+
+static void arrived(const std::shared_ptr<Picture> &p, const Decoded &d) {
+    p->loading = false;
+    if (d.img.isNull()) {
+        p->broken = true; // not asked for again; whatever was read before is still shown
+    } else if (d.img.width() > p->img.width()) {
+        p->img = d.img;
+        p->full = d.full;
     }
-    const qsizetype cost = 1 + (p->img.isNull() ? bytes.size() : p->img.sizeInBytes()) / 1024;
-    if (!cache.insert(key, p, std::min<qsizetype>(cost, cache.maxCost()))) return nullptr;
+    if (const auto *kept = pictures().object(p->key); kept && *kept == p) keepPicture(p); // with its true size
+    const auto waiting = std::exchange(p->waiting, {});
+    for (const auto &w : waiting)
+        if (w.first) w.second();
+}
+
+static std::shared_ptr<Picture> newPicture(const QJsonObject &o, bool light, bool cache) {
+    const bool dark = light && o.value("tpl").toInt() && !o.value("keep").toInt();
+    const QString src = o.value("src").toString();
+    const QString key = QString::number(qHash(src)) + ':' + QString::number(src.size()) + (dark ? "d" : "");
+    if (auto *known = pictures().object(key)) return *known;
+    auto p = std::make_shared<Picture>();
+    p->key = key;
+    if (QStringView(src).left(src.indexOf(',') + 1).contains(u"svg")) {
+        const QByteArray bytes = dataUrlBytes(src, nullptr);
+        p->text = bytes.size();
+        p->svg = std::make_unique<QSvgRenderer>(knownFonts(dark ? darkened(bytes) : bytes));
+    }
+    if (cache) keepPicture(p);
     return p;
 }
 
-void paintImage(QPainter &g, const QJsonObject &o, bool light) {
+std::shared_ptr<Picture> loadPicture(const QJsonObject &o, bool light, bool cache) {
+    auto p = newPicture(o, light, cache);
+    constexpr int kAll = 1 << 30;
+    if (!p->serves(kAll)) arrived(p, decode(dataUrlBytes(o.value("src").toString(), nullptr), kAll));
+    return p;
+}
+
+std::shared_ptr<Picture> screenPicture(const QJsonObject &o, bool light) { return newPicture(o, light, true); }
+
+void sharpen(const std::shared_ptr<Picture> &p, const QJsonObject &o, int pixels, QObject *context,
+             const std::function<void()> &ready) {
+    if (!p || p->serves(pixels)) return;
+    const QString src = o.value("src").toString();
+    // a small one is quicker read here than waited for
+    if (src.size() < 300 * 1024) {
+        arrived(p, decode(dataUrlBytes(src, nullptr), pixels));
+        return;
+    }
+    if (std::none_of(p->waiting.cbegin(), p->waiting.cend(), [context](const auto &w) { return w.first == context; }))
+        p->waiting << qMakePair(QPointer<QObject>(context), ready);
+    if (p->loading) return; // and if that turns out not sharp enough, the repaint asks again
+    p->loading = true;
+    QThreadPool::globalInstance()->start([p, src, pixels]() mutable {
+        const Decoded d = decode(dataUrlBytes(src, nullptr), pixels);
+        QMetaObject::invokeMethod(qApp, [p = std::move(p), d] { arrived(p, d); }, Qt::QueuedConnection);
+    });
+}
+
+void paintImage(QPainter &g, const QJsonObject &o, bool light) { paintImage(g, o, loadPicture(o, light).get()); }
+
+void paintImage(QPainter &g, const QJsonObject &o, Picture *p) {
     const QRectF r(o.value("x").toDouble(), o.value("y").toDouble(), o.value("w").toDouble(), o.value("h").toDouble());
-    const bool dark = light && o.value("tpl").toInt() && !o.value("keep").toInt();
-    Picture *p = picture(o.value("src").toString(), dark);
     g.save();
     g.translate(r.center());
     g.rotate(o.value("r").toDouble());
     const QRectF local(-r.width() / 2, -r.height() / 2, r.width(), r.height());
     g.setRenderHints(QPainter::SmoothPixmapTransform | QPainter::Antialiasing);
-    if (p && p->svg && p->svg->isValid()) p->svg->render(&g, local);
-    else if (p && !p->img.isNull()) g.drawImage(local, p->img);
-    else {
+    if (p && p->svg && p->svg->isValid()) {
+        p->svg->render(&g, local);
+    } else if (p && !p->img.isNull()) {
+        g.drawImage(local, p->img);
+    } else if (p && p->loading) {
+        g.fillRect(local, QColor(128, 128, 128, 30)); // on its way
+    } else {
         g.setPen(QPen(Qt::gray, 1, Qt::DashLine));
         g.drawRect(local);
     }
@@ -216,8 +338,15 @@ void PdfStore::keep(const QString &file, int index, const QImage &img) {
     m_bytes += img.sizeInBytes();
     m_order.removeAll(key);
     m_order << key;
-    while (m_bytes > 384ll * 1024 * 1024 && m_order.size() > 1) m_bytes -= m_cache.take(m_order.takeFirst()).sizeInBytes();
+    // two pages are always kept: at full zoom one page is larger than the whole allowance's share
+    while (m_bytes > 128ll * 1024 * 1024 && m_order.size() > 2) m_bytes -= m_cache.take(m_order.takeFirst()).sizeInBytes();
     emit ready(file, index);
+}
+
+void PdfStore::trim() {
+    m_cache.clear();
+    m_order.clear();
+    m_bytes = 0;
 }
 
 void PdfStore::render(const QString &file, int index, int width) {
@@ -229,21 +358,42 @@ void PdfStore::render(const QString &file, int index, int width) {
             d->renderer->requestPage(index, QSize(width, int(width * s.height() / s.width())));
             return;
         }
+        m_broken.insert(key);
     }
     m_waiting.remove(key);
 }
 
 PdfStore::Doc *PdfStore::open(const QString &file) {
     auto it = m_docs.find(file);
-    if (it != m_docs.end()) return &it.value();
+    if (it != m_docs.end()) {
+        if (m_docOrder.isEmpty() || m_docOrder.last() != file) {
+            m_docOrder.removeAll(file);
+            m_docOrder << file;
+        }
+        return &it.value();
+    }
+    if (m_broken.contains(file)) return nullptr;
     const QString path = m_dir + '/' + file + ".bin";
-    if (!QFile::exists(path)) return nullptr;
+    if (!QFile::exists(path)) return nullptr; // not here yet: it may still arrive
     Doc d;
     d.doc = new QPdfDocument(this);
     if (d.doc->load(path) != QPdfDocument::Error::None) {
         delete d.doc;
+        m_broken.insert(file);
         return nullptr;
     }
+    // only a few stay open (each has its own thread); one that is drawing is left alone
+    for (int i = 0; m_docs.size() >= 3 && i < m_docOrder.size();) {
+        const QString other = m_docOrder.at(i);
+        bool busy = false;
+        for (const QString &k : std::as_const(m_waiting)) busy = busy || k.startsWith(other + '/');
+        if (busy) { ++i; continue; }
+        const Doc old = m_docs.take(other);
+        if (old.renderer) old.renderer->deleteLater(); // we may be inside its own signal
+        if (old.doc) old.doc->deleteLater();
+        m_docOrder.removeAt(i);
+    }
+    m_docOrder << file;
     d.renderer = new QPdfPageRenderer(this);
     d.renderer->setDocument(d.doc);
     d.renderer->setRenderMode(QPdfPageRenderer::RenderMode::MultiThreaded);
@@ -251,7 +401,7 @@ PdfStore::Doc *PdfStore::open(const QString &file) {
             [this, file](int page, QSize, const QImage &img, QPdfDocumentRenderOptions, quint64) {
                 const QString key = file + '/' + QString::number(page);
                 m_waiting.remove(key);
-                if (img.isNull()) return;
+                if (img.isNull()) { m_broken.insert(key); return; }
                 if (const int w = m_widths.take(key); w && !m_disk.isEmpty())
                     m_io.start([path = diskPath(file, page, w), img] {
                         QSaveFile f(path);
@@ -271,7 +421,7 @@ QImage PdfStore::page(const QString &file, int index, int width) {
         m_order << key;
         if (have.width() >= want) return have;
     }
-    if (!m_waiting.contains(key)) {
+    if (!m_waiting.contains(key) && !m_broken.contains(key) && !m_broken.contains(file)) {
         m_waiting.insert(key);
         const QString path = diskPath(file, index, want);
         if (!m_disk.isEmpty() && QFile::exists(path)) {
@@ -308,6 +458,7 @@ QList<QSizeF> PdfStore::pageSizes(const QString &path) {
 }
 
 void PdfStore::forget(const QString &file) {
+    m_broken.removeIf([&](const QString &k) { return k == file || k.startsWith(file + '/'); });
     for (const QString &k : std::as_const(m_order))
         if (k.startsWith(file + '/')) m_bytes -= m_cache.take(k).sizeInBytes();
     m_order.removeIf([&](const QString &k) { return k.startsWith(file + '/'); });

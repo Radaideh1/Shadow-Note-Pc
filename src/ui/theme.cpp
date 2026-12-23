@@ -289,6 +289,8 @@ static QString iconBody(const QString &name) {
         {"copy", "<rect x='9' y='9' width='11' height='11' rx='2'/><path d='M15 9V4H4v11h5'/>"},
         {"close", "<path d='M6 6l12 12M18 6 6 18'/>"},
         {"swap", "<path d='M4 8h15l-4-4M20 16H5l4 4'/>"},
+        {"down", "<path d='M6 9.500l6 6 6-6'/>"},
+        {"right", "<path d='M9.500 6l6 6-6 6'/>"},
         {"pages", "<rect x='4' y='3' width='7' height='8'/><rect x='13' y='3' width='7' height='8'/><rect x='4' y='13' width='7' height='8'/><rect x='13' y='13' width='7' height='8'/>"},
     };
     return m.value(name);

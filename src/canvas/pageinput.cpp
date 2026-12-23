@@ -438,8 +438,14 @@ void PageView::move(QPointF vp, double pressure) {
         const QPointF prev = m_path.last();
         const double moved = QLineF(prev, s).length();
         if (moved < 0.6 / z) break;
-        if (QLineF(prev, s).length() > 1.2 && !m_straightened) m_holdTimer.start();
+        if (moved > 1.2 && !m_straightened) m_holdTimer.start();
+        // only the part of the line that changed is painted again
+        const double edge = m_live.w + 4;
+        QRectF changed;
+        auto include = [&](const QPointF &p) { changed |= QRectF(p.x() - edge, p.y() - edge, 2 * edge, 2 * edge); };
         if (m_straightened) {
+            include(m_live.pt(0));
+            include(m_live.pt(m_live.count() - 1));
             QPointF end = s;
             const QPointF a = m_live.pt(0);
             if (m_tools->ruler) { // stay on the ruler's edge
@@ -449,19 +455,24 @@ void PageView::move(QPointF vp, double pressure) {
             }
             m_live.p = {a.x(), a.y(), 0.5, end.x(), end.y(), 0.5};
             m_path << s;
+            include(end);
         } else {
             m_live.add(s.x(), s.y(), m_live.noPressure ? 0.5 : pressure);
             m_path << s;
+            // the curve bends on its neighbours: the last few points cover all that moved
+            for (int i = std::max(0, m_live.count() - 4); i < m_live.count(); ++i) include(m_live.pt(i));
         }
-        viewport()->update();
+        repaintScene(changed);
         break;
     }
-    case Act::Erase:
+    case Act::Erase: {
         // erase along the whole way, not only where the pen reported
         for (int i = 1, n = std::max(1, int(QLineF(m_last, s).length() * z / 6)); i <= n; ++i)
             eraseAt(m_last + d * (double(i) / n));
-        viewport()->update();
+        const double ring = 14 / z; // the circle that shows the eraser, where it was and where it is
+        repaintScene(QRectF(m_last, s).normalized().adjusted(-ring, -ring, ring, ring));
         break;
+    }
     case Act::Shape:
         m_shape = shapes::make(m_tools->shape, m_start, s, heldPen(*m_tools).width);
         viewport()->update();
@@ -563,11 +574,17 @@ void PageView::release(QPointF vp) {
         if (i >= 0) pickWheel(i); // otherwise it stays open for a tap
         break;
     }
-    case Act::Draw:
+    case Act::Draw: {
         m_act = act;
-        finishInk();
+        const QRectF drawn = finishInk();
         m_act = Act::None;
-        break;
+        if (drawn.isNull()) break;
+        // only where the new line is: painting the whole page again takes a moment on a full one
+        updateBars();
+        repaintScene(drawn);
+        emit stateChanged();
+        return;
+    }
     case Act::Erase:
         if (m_erasedSomething) markDirty();
         break;
@@ -582,7 +599,7 @@ void PageView::release(QPointF vp) {
                 for (const QPointF &p : line) st.add(p.x(), p.y(), 0.5);
                 st.updateBox();
                 m_data.strokes << st;
-                inkChanged(st.box);
+                addInk(st);
             }
             markDirty();
         }
@@ -624,7 +641,7 @@ void PageView::release(QPointF vp) {
             m_data.blocks[i].insert("x", std::round(m_boxes.value(id)->x()));
             m_data.blocks[i].insert("y", std::round(m_boxes.value(id)->y()));
         }
-        if (off.isNull() && !m_undo.isEmpty()) m_undo.removeLast();
+        if (off.isNull()) dropUndo();
         else markDirty();
         inkChanged();
         break;
@@ -633,7 +650,7 @@ void PageView::release(QPointF vp) {
     case Act::SizeImage:
     case Act::TurnImage: {
         const int i = imageIndex(m_selImage);
-        if (i >= 0 && m_data.images[i] == m_imageBefore) { if (!m_undo.isEmpty()) m_undo.removeLast(); }
+        if (i >= 0 && m_data.images.at(i) == m_imageBefore) dropUndo();
         else markDirty();
         break;
     }
@@ -646,7 +663,7 @@ void PageView::release(QPointF vp) {
             m_data.blocks[i].insert("x", std::round(t->x()));
             m_data.blocks[i].insert("y", std::round(t->y()));
             m_data.blocks[i].insert("w", std::round(t->textWidth()));
-            if (before == m_data.blocks[i] && !m_undo.isEmpty()) m_undo.removeLast();
+            if (before == m_data.blocks[i]) dropUndo();
             else markDirty();
         }
         break;
@@ -678,8 +695,8 @@ void PageView::onHold() {
     viewport()->update();
 }
 
-void PageView::finishInk() {
-    if (!m_hasLive) return;
+QRectF PageView::finishInk() {
+    if (!m_hasLive) return {};
     m_hasLive = false;
     Stroke s = m_live;
     // a quick scribble over writing erases it
@@ -695,22 +712,22 @@ void PageView::finishInk() {
         }
         if (!hit.isEmpty()) {
             pushUndo();
-            for (auto i = hit.crbegin(); i != hit.crend(); ++i) m_data.strokes.removeAt(*i);
-            inkChanged();
+            QRectF area = b;
+            for (auto i = hit.crbegin(); i != hit.crend(); ++i) {
+                const Stroke o = m_data.strokes.takeAt(*i);
+                area |= o.box.adjusted(-o.w - 2, -o.w - 2, o.w + 2, o.w + 2);
+            }
+            inkChanged(area);
             markDirty();
-            viewport()->update();
-            return;
+            return area;
         }
     }
     s.updateBox();
     pushUndo();
     m_data.strokes << s;
-    inkChanged(s.box);
+    addInk(s);
     markDirty();
-    if (s.box.right() > m_board.width() || s.box.bottom() > m_board.height()) {
-        layoutBoard();
-        inkChanged();
-    }
+    return s.box.adjusted(-s.w - 2, -s.w - 2, s.w + 2, s.w + 2);
 }
 
 void PageView::cancelInk() {
@@ -815,6 +832,13 @@ void PageView::duplicateSelection() {
 
 void PageView::nudge(QPointF by) {
     if (m_readOnly) return;
+    // a locked picture stays where it is, and then there is nothing to do
+    const bool anything = !m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selBlock.isEmpty()
+        || std::any_of(m_data.images.cbegin(), m_data.images.cend(), [&](const QJsonObject &o) {
+               const QString id = o.value("id").toString();
+               return (id == m_selImage || m_selImages.contains(id)) && !o.value("lock").toInt();
+           });
+    if (!anything) return;
     pushUndo();
     for (int i : std::as_const(m_selStrokes)) m_data.strokes[i].translate(by.x(), by.y());
     auto shift = [by](QJsonObject &o) {
@@ -1011,6 +1035,7 @@ void PageView::dragMoveEvent(QDragMoveEvent *e) {
 }
 
 void PageView::dropEvent(QDropEvent *e) {
+    emit activated(this); // what is dropped is added to this side
     if (e->mimeData()->hasUrls()) {
         for (const QUrl &u : e->mimeData()->urls()) {
             const QString path = u.toLocalFile();
@@ -1043,8 +1068,7 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
     if (m_hasLive) {
         g->save();
         if (m_live.hl) g->setOpacity(0.38);
-        Stroke s = m_live;
-        paintStroke(*g, s, inkColor());
+        paintStroke(*g, m_live, inkColor());
         g->restore();
     }
     for (const QPolygonF &line : std::as_const(m_shape)) {
@@ -1136,6 +1160,8 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
     g->restore();
 }
 
+void PageView::repaintScene(const QRectF &r) { viewport()->update(mapFromScene(r).boundingRect().adjusted(-3, -3, 3, 3)); }
+
 QTransform PageView::rulerTransform() const {
     QTransform t;
     t.translate(m_rulerPos.x(), m_rulerPos.y());
@@ -1165,7 +1191,7 @@ void PageView::paintRuler(QPainter &g) {
         g.drawLine(QLineF(px, r.top(), px, r.top() + len));
         g.drawLine(QLineF(px, r.bottom(), px, r.bottom() - len));
     }
-    const QStringList labels{"−15", "+15", "0°", "✕"};
+    const QStringList labels{"−15", "+15", "0°", ""}; // the last one closes: a cross is drawn
     QFont f = qApp->font();
     f.setPixelSize(12);
     g.setFont(f);
@@ -1173,7 +1199,13 @@ void PageView::paintRuler(QPainter &g) {
         const QRectF b(-78 + i * 52 - 17, -13, 34, 26);
         g.setBrush(Theme::get().c(Theme::get().p().pane2));
         g.drawRoundedRect(b, 8, 8);
-        g.drawText(b, Qt::AlignCenter, labels[i]);
+        if (i < 3) {
+            g.drawText(b, Qt::AlignCenter, labels[i]);
+        } else {
+            const QPointF c = b.center();
+            g.drawLine(c + QPointF(-4, -4), c + QPointF(4, 4));
+            g.drawLine(c + QPointF(-4, 4), c + QPointF(4, -4));
+        }
     }
     g.setBrush(Theme::get().accent());
     g.drawEllipse(QPointF(kRulerLen / 2, 0), 11, 11);

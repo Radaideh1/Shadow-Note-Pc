@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <QWebSocket>
 #include <QWebSocketServer>
+#include <functional>
 
 namespace sn {
 
@@ -34,16 +35,26 @@ signals:
     void activity(const QString &text);
 
 private:
-    struct Peer { bool authed = false; bool alive = true; QString dev; };
+    /// A message waiting its turn on a socket. It is built when the turn comes, so a long first sync
+    /// holds one message in memory at a time. A `heavy` one (a whole PDF) is built off the window's thread.
+    struct Outgoing { std::function<QByteArray()> make; bool heavy = false; };
+    struct Peer {
+        bool authed = false, alive = true, refused = false, busy = false;
+        QString dev;
+        QList<Outgoing> queue;
+    };
     void onTcp();
     void onSocket();
     /// Reading a message can take a while (a whole PDF arrives as text), so it happens off the window's thread.
     void onMessage(QWebSocket *ws, const QString &text);
-    void handle(QWebSocket *ws, const QJsonObject &msg, const QHash<QString, QByteArray> &blobs);
+    void handle(QWebSocket *ws, const QJsonObject &msg, const QHash<QString, QByteArray> &blobs, const QList<QByteArray> &docs);
     void sendSince(QWebSocket *ws, qint64 since);
-    void send(QWebSocket *ws, const QJsonObject &msg);
+    void post(QWebSocket *ws, const Outgoing &out);
+    void post(QWebSocket *ws, const QByteArray &message);
+    void pump(QWebSocket *ws);
     void broadcastPending();
-    void broadcast(const QJsonObject &msg, QWebSocket *except);
+    void broadcast(const QByteArray &message, QWebSocket *except);
+    bool anyoneBut(QWebSocket *except) const;
     QByteArray statusPage() const;
 
     Library *m_lib;

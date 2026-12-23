@@ -15,6 +15,7 @@ class Tree : public QTreeWidget {
 public:
     explicit Tree(QWidget *parent = nullptr);
     QString idOf(const QTreeWidgetItem *i) const { return i ? i->data(0, Qt::UserRole).toString() : QString(); }
+    static constexpr int kOpen = Qt::UserRole + 1; // set on rows that open and close
 
 signals:
     /// Something was dragged and dropped onto another row.
@@ -22,6 +23,7 @@ signals:
 
 protected:
     void dropEvent(QDropEvent *e) override;
+    void drawRow(QPainter *g, const QStyleOptionViewItem &option, const QModelIndex &index) const override;
 };
 
 class Panes : public QWidget {

@@ -21,5 +21,8 @@ if ($Deploy -and -not $CoreOnly) {
     # windeployqt writes harmless warnings to stderr, which "Stop" would turn into a failure
     $ErrorActionPreference = "Continue"
     & "$Qt\bin\windeployqt.exe" --release --force --compiler-runtime dist\ShadowNote.exe
-    exit $LASTEXITCODE
+    $code = $LASTEXITCODE
+    # sync is plain WebSocket: without this Qt does not go looking for OpenSSL on the machine when a device connects
+    Remove-Item dist\tls\qopensslbackend.dll -ErrorAction SilentlyContinue
+    exit $code
 }

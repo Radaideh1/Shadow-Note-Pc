@@ -19,6 +19,7 @@
 #include <QMessageBox>
 #include <QPageLayout>
 #include <QPainter>
+#include <QPixmapCache>
 #include <QPrintDialog>
 #include <QPrinter>
 #include <QPushButton>
@@ -32,6 +33,14 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidgetAction>
+#ifdef Q_OS_WIN
+#include <malloc.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace sn {
 
@@ -39,7 +48,7 @@ void printPage(Library *lib, const PageView &view, QPrinter &printer);
 
 MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(server) {
     setWindowTitle("Shadow Note");
-    setWindowIcon(QIcon(":/icons/AppIcon.png"));
+    setWindowIcon(QIcon(":/icons/shadownote.png"));
     resize(1360, 860);
     loadToolState(m_tools);
     PdfStore::get().setFolder(lib->dir() + "/files");
@@ -131,12 +140,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     connect(lib, &Library::remoteChanged, this, [this](Kind k, const QString &id) {
         if (k != Kind::Doc) return;
         for (PageView *p : {m_main, m_side})
-            if (p && p->pageId() == id) {
-                const int h = p->horizontalScrollBar()->value(), y = p->verticalScrollBar()->value();
-                p->reload();
-                p->horizontalScrollBar()->setValue(h);
-                p->verticalScrollBar()->setValue(y);
-            }
+            if (p && p->pageId() == id) p->reload();
     });
     connect(lib, &Library::fileArrived, this, [this](const QString &) {
         for (PageView *p : {m_main, m_side})
@@ -150,11 +154,10 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     connect(lib, &Library::writeFailed, this, [this] { toast("Could not save the page — check the disk"); });
     connect(&Theme::get(), &Theme::changed, this, &MainWindow::restyle);
     connect(&Theme::get(), &Theme::pensChanged, this, [this] { rebuildPenButtons(); syncButtons(); });
-    connect(qApp, &QCoreApplication::aboutToQuit, this, [this] {
-        for (PageView *p : {m_main, m_side})
-            if (p) p->save();
-        saveToolState(m_tools);
-    });
+    connect(qApp, &QCoreApplication::aboutToQuit, this, &MainWindow::saveAll);
+    m_trimTimer.setSingleShot(true);
+    m_trimTimer.setInterval(3000);
+    connect(&m_trimTimer, &QTimer::timeout, this, &MainWindow::trimMemory);
 
     buildShortcuts();
     buildTray();
@@ -173,6 +176,14 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     if (!geo.isEmpty()) restoreGeometry(geo);
 }
 
+MainWindow::~MainWindow() {
+    // The pages go before this window's own members: they report back to it while being taken down.
+    for (PageView *p : {m_main, m_side})
+        if (p) p->disconnect(this);
+    m_main = m_side = m_active = nullptr;
+    delete takeCentralWidget();
+}
+
 PageView *MainWindow::makeView() {
     auto *p = new PageView(m_lib, &m_tools);
     connect(p, &PageView::toast, this, &MainWindow::toast);
@@ -180,6 +191,8 @@ PageView *MainWindow::makeView() {
         // a touch on the page puts away the columns that float over it
         if (m_floating && m_panes->mode() != 2) m_panes->setMode(2);
         if (m_active == v) return;
+        // both sides may show one page: what was done on the side being left is written first
+        if (m_active) m_active->save();
         m_active = v;
         if (m_side) {
             const QString line = "border-top: 2px solid " + Theme::get().accent().name() + ";";
@@ -211,6 +224,7 @@ PageView *MainWindow::makeView() {
 }
 
 void MainWindow::openPage(const QString &id, const QString &block) {
+    if (m_side && m_side->pageId() == id) m_side->save();
     m_main->open(id);
     m_active = m_main;
     m_panes->reveal(id);
@@ -230,6 +244,8 @@ void MainWindow::openAside(const QString &id) {
         bar->setContentsMargins(8, 2, 6, 2);
         auto *name = new QToolButton;
         name->setObjectName("sideName");
+        name->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        name->setIconSize(QSize(12, 12));
         name->setFocusPolicy(Qt::NoFocus);
         bar->addWidget(name);
         bar->addStretch();
@@ -268,9 +284,13 @@ void MainWindow::openAside(const QString &id) {
             m.exec(name->mapToGlobal(QPoint(0, name->height())));
         });
     }
+    if (m_main->pageId() == id) m_main->save();
     m_side->open(id);
     const QString t = m_lib->item(id).value("title").toString();
-    if (auto *name = m_sideBox->findChild<QToolButton *>("sideName")) name->setText((t.isEmpty() ? "Untitled page" : t) + " ▾");
+    if (auto *name = m_sideBox->findChild<QToolButton *>("sideName")) {
+        name->setText(t.isEmpty() ? "Untitled page" : t);
+        name->setIcon(Theme::get().icon("down"));
+    }
 }
 
 void MainWindow::closeAside() {
@@ -513,8 +533,9 @@ void MainWindow::buildRibbon() {
     }, true);
     // the small arrow beside a tool opens its choices
     auto options = [&](const QString &tip) {
-        auto *b = button({}, {}, QString::fromUtf8("▾"), tip, [] {});
+        auto *b = button({}, "down", {}, tip, [] {});
         b->setObjectName("arrow");
+        b->setIconSize(QSize(12, 12));
         return b;
     };
     auto *er = button("eraser", "eraser", "Eraser", "Eraser (press again to stop)", [this] {
@@ -900,8 +921,9 @@ void MainWindow::syncButtons() {
 }
 
 void MainWindow::restyle() {
-    qApp->setPalette(Theme::get().palette());
-    qApp->setStyleSheet(Theme::get().styleSheet());
+    // setting them again, even unchanged, styles every widget anew
+    if (const QPalette p = Theme::get().palette(); p != qApp->palette()) qApp->setPalette(p);
+    if (const QString s = Theme::get().styleSheet(); s != qApp->styleSheet()) qApp->setStyleSheet(s);
     for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second));
     for (PageView *p : {m_main, m_side})
         if (p) p->restyle();
@@ -1021,7 +1043,7 @@ void MainWindow::toast(const QString &text) {
 
 void MainWindow::buildTray() {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
-    m_tray = new QSystemTrayIcon(QIcon(":/icons/AppIcon.png"), this);
+    m_tray = new QSystemTrayIcon(windowIcon(), this);
     m_tray->setToolTip("Shadow Note — sync server");
     auto *m = new QMenu(this);
     m->addAction("Open Shadow Note", this, &MainWindow::showFromTray);
@@ -1046,11 +1068,45 @@ void MainWindow::quit() {
     qApp->quit();
 }
 
-void MainWindow::closeEvent(QCloseEvent *e) {
+void MainWindow::saveAll() {
     for (PageView *p : {m_main, m_side})
         if (p) p->save();
+    saveToolState(m_tools);
     Theme::get().prefs().setValue("window/geometry", saveGeometry());
     Theme::get().prefs().setValue("panes/mode", m_shownMode);
+    Theme::get().prefs().sync();
+    m_lib->flush();
+    m_lib->flushConfig();
+}
+
+// Put away in the tray or minimized for a while: what can be drawn or read again is let go.
+// The program stays running all day as the sync server, so this is most of its life.
+void MainWindow::trimMemory() {
+    if (isVisible() && !isMinimized()) return;
+    for (PageView *p : {m_main, m_side})
+        if (p) p->trimMemory();
+    dropPictures();
+    PdfStore::get().trim();
+    m_lib->trimCache();
+    QPixmapCache::clear();
+#ifdef Q_OS_WIN
+    _heapmin();
+    SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1));
+#endif
+}
+
+void MainWindow::hideEvent(QHideEvent *e) {
+    m_trimTimer.start();
+    QMainWindow::hideEvent(e);
+}
+
+void MainWindow::changeEvent(QEvent *e) {
+    if (e->type() == QEvent::WindowStateChange && isMinimized()) m_trimTimer.start();
+    QMainWindow::changeEvent(e);
+}
+
+void MainWindow::closeEvent(QCloseEvent *e) {
+    saveAll();
     if (!m_quitting && m_tray && Theme::get().prefs().value("server/tray", true).toBool()) {
         hide();
         e->ignore();

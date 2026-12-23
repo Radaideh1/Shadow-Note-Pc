@@ -87,6 +87,7 @@ public:
     bool readOnly() const { return m_readOnly; }
     void setReadOnly(bool on);
     void toolsChanged();
+    void trimMemory(); // the window is put away: drop what can be drawn again
 
     // text (the box being edited, or the last one)
     QTextCursor textCursorNow() const;
@@ -153,7 +154,7 @@ private:
 
     // building the scene
     void rebuild();
-    void layoutBoard();
+    void layoutBoard(bool onlyGrow = false);
     void placeImages();
     TextBox *addTextItem(const QJsonObject &b);
     void styleTextBox(TextBox *t);
@@ -168,6 +169,11 @@ private:
     void commitTexts();
     void markDirty();
     void pushUndo();             // before a change
+    void keepForUndo();
+    void dropUndo();             // the change did not happen after all
+    void repaintScene(const QRectF &r);
+    void addInk(const Stroke &s); // a new stroke, on top of the rest
+    void fillThumbnails();
     void restoreData(const PageData &d);
     int blockIndex(const QString &id) const;
     int imageIndex(const QString &id) const;
@@ -178,7 +184,7 @@ private:
     void move(QPointF vp, double pressure);
     void release(QPointF vp);
     void startInk(QPointF scene, double pressure, Src src);
-    void finishInk();
+    QRectF finishInk(); // what of the page needs painting again; null: all of it
     void cancelInk();
     void onHold();
     void eraseAt(QPointF scene);
@@ -211,6 +217,7 @@ private:
     PageData m_data;
     QList<PdfRect> m_pdfRects;
     QList<PageData> m_undo, m_redo;
+    QList<PageData> m_redoKept;  // what could be redone before the last step was begun
     QSizeF m_board;
     QTimer m_saveTimer, m_holdTimer, m_titleTimer;
 
@@ -221,7 +228,6 @@ private:
     QGraphicsTextItem *m_title = nullptr;
     QGraphicsSimpleTextItem *m_date = nullptr;
     QPointer<TextBox> m_lastBox;
-    PageData m_textBefore;
     bool m_textUndoPending = false;
 
     // gesture in progress

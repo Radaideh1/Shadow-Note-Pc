@@ -20,12 +20,17 @@ class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
     MainWindow(Library *lib, SyncServer *server);
+    ~MainWindow() override;
     void showFromTray();
+    /// Everything not yet on disk, now: closing, quitting, the computer shutting down.
+    void saveAll();
     /// Open a PDF handed to the program (drag and drop, "Open with").
     void importPdf(const QString &path, const QString &sectionId = {});
 
 protected:
     void closeEvent(QCloseEvent *e) override;
+    void hideEvent(QHideEvent *e) override;
+    void changeEvent(QEvent *e) override;
     void resizeEvent(QResizeEvent *e) override;
     bool eventFilter(QObject *o, QEvent *e) override; // dragging pens along the toolbar
 
@@ -49,6 +54,7 @@ private:
     void penEditor(int index);
     void updateCloud();
     void quit();
+    void trimMemory();
     /// Beside the page when there is room, over it when there is not.
     void layoutPanes();
 
@@ -63,7 +69,7 @@ private:
     QStackedWidget *m_stack = nullptr;
     QTabBar *m_tabs = nullptr;
     QLabel *m_bookLabel = nullptr, *m_toast = nullptr;
-    QTimer m_toastTimer;
+    QTimer m_toastTimer, m_trimTimer;
     QHBoxLayout *m_penRow = nullptr;
     QList<QToolButton *> m_penButtons;
     QHash<QString, QToolButton *> m_buttons;
