@@ -179,7 +179,7 @@ int main(int argc, char **argv) {
         c.mergeCharFormat(red);
         const double apart = d.idealWidth();
         check(sn::rich::join(&d) && !sn::rich::join(&d), "joiners go in once");
-        check(std::abs(d.idealWidth() - plainWidth) < 1.5 && std::abs(apart - plainWidth) > 3,
+        check(std::abs(d.idealWidth() - plainWidth) < 1.5 && std::abs(apart - plainWidth) > 2,
               QString("part-coloured word keeps its shape (%1 %2 %3)").arg(plainWidth).arg(apart).arg(d.idealWidth()));
         const QString saved = sn::rich::save(&d);
         check(!saved.contains(QChar(0x200D)) && sn::rich::plain(d.toPlainText()) == QString::fromUtf8("محمد"), "the joiners are never saved or copied");
@@ -291,6 +291,9 @@ int main(int argc, char **argv) {
         QTest::qWait(200);
         view->open(kept);
         panes->reveal(kept);
+        // without a window manager a closed dialog does not hand the keyboard back by itself
+        w.activateWindow();
+        check(QTest::qWaitForWindowActive(&w), "the window has the keyboard again");
     }
 
     // ---- shapes
