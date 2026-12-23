@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
     check(tool("Pen 3"), "pick the blue pen");
     drag({{120, 330}, {260, 330}});
     check(count("strokes") == 3, "three strokes");
-    check(tool("Eraser (click again for options)"), "eraser");
+    check(tool("Eraser (press again to stop)"), "eraser");
     drag({{190, 310}, {190, 350}});
     check(count("strokes") == 2, "eraser removes the stroke it crosses");
 
@@ -297,9 +297,60 @@ int main(int argc, char **argv) {
     }
 
     // ---- shapes
-    check(tool("Shapes (click again to choose)"), "shape tool");
+    check(tool("Shapes (press again to stop)"), "shape tool");
     drag({{520, 240}, {700, 330}});
     check(count("strokes") == 3, "a line shape");
+
+    // ---- a tool pressed again is put down
+    {
+        auto *tabsNow = w.findChild<QTabBar *>();
+        tabsNow->setCurrentIndex(2);
+        for (const char *tip : {"Shapes (press again to stop)", "Eraser (press again to stop)", "Select by drawing around (press again to stop)", "Pen 2"}) {
+            tool("Type");
+            tool(tip);
+            tool(tip);
+            QToolButton *type = nullptr;
+            for (QToolButton *b : w.findChildren<QToolButton *>())
+                if (b->toolTip() == "Type") type = b;
+            check(type && type->isChecked(), QString("pressing again puts it down: ") + tip);
+        }
+        tabsNow->setCurrentIndex(0);
+        QTest::qWait(100);
+    }
+
+    // ---- the ruled paper is only a background
+    {
+        sn::TextBox *box = nullptr;
+        auto find = [&] {
+            for (QGraphicsItem *i : view->scene()->items())
+                if (auto *t = dynamic_cast<sn::TextBox *>(i); t && t->toPlainText().contains("Karnaugh")) return t;
+            return static_cast<sn::TextBox *>(nullptr);
+        };
+        const QRectF was = find()->sceneBoundingRect();
+        bool same = true;
+        for (const char *rule : {"lines-wide", "grid-small", "none", "lines-narrow", "dots", "lines-college"}) {
+            view->setPaper("rule", rule);
+            box = find();
+            same = same && box && box->sceneBoundingRect() == was;
+        }
+        check(same, "changing the ruling leaves the text where and as it was");
+        check(sn::sheetNumber(0, 0, 6) == 1 && sn::sheetNumber(0, 1, 6) == 2 && sn::sheetNumber(1, 0, 6) == 3
+                  && sn::sheetNumber(1, 1, 6) == 4 && sn::sheetNumber(0, 2, 6) == 13, "sheets are numbered 1 over 2, then 3 over 4");
+    }
+
+    // ---- a section opens and closes from anywhere on its row
+    {
+        auto *tree = w.findChild<sn::Panes *>()->findChildren<sn::Tree *>().last();
+        auto *row = tree->topLevelItem(0);
+        const QString sid = tree->idOf(row), kept = view->pageId();
+        const QPoint middle = tree->visualItemRect(row).center();
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, middle);
+        QTest::qWait(250);
+        check(lib.item(sid).value("collapsed").toBool() && view->pageId() == kept, "a click on the name closes the section");
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, middle);
+        QTest::qWait(250);
+        check(!lib.item(sid).value("collapsed").toBool(), "and another opens it");
+    }
 
     // ---- template, page settings, links
     view->insertTemplate("data:image/svg+xml;base64," + QString::fromLatin1(QByteArray(
@@ -354,6 +405,19 @@ int main(int argc, char **argv) {
     }
     view->scene()->clearFocus();
     shot("1-dark-page");
+
+    // ---- a page's own colour shows in the list
+    {
+        lib.setField(page, "color", "#e46fb4");
+        QTest::qWait(200);
+        auto *tree = w.findChild<sn::Panes *>()->findChildren<sn::Tree *>().last();
+        bool shown = false;
+        for (int i = 0; i < tree->topLevelItem(0)->childCount(); ++i) {
+            auto *item = tree->topLevelItem(0)->child(i);
+            if (tree->idOf(item) == page) shown = !item->icon(0).isNull();
+        }
+        check(shown, "a coloured page shows its colour");
+    }
 
     // ---- ribbon tabs and themes
     auto *tabs = w.findChild<QTabBar *>();
@@ -449,6 +513,7 @@ int main(int argc, char **argv) {
         QTest::qWait(900);
         check(view->isPdfPage() && view->pdfPageCount() == 3, "PDF opens as its own page with 3 pages");
         check(lib.fileIds().size() == 1, "PDF stored once as a file");
+        tool("Type");
         tool("Pen 2");
         drag({{150, 300}, {500, 320}});
         check(count("strokes") == 1, "writing on the PDF");

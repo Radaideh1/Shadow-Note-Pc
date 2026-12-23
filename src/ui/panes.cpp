@@ -147,11 +147,10 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     });
     connect(m_sections, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *i, int) {
         const QString id = m_sections->idOf(i);
-        const bool section = m_lib->item(id).value("type").toString() == "section";
-        // the arrow area folds the section, the name opens its summary
-        const int x = m_sections->viewport()->mapFromGlobal(QCursor::pos()).x();
-        if (section && x < 30) {
-            m_lib->setField(id, "collapsed", !m_lib->item(id).value("collapsed").toBool());
+        if (m_lib->item(id).value("type").toString() == "section") {
+            const bool open = !i->isExpanded();
+            i->setExpanded(open); // at once; the saved state follows
+            m_lib->setField(id, "collapsed", !open);
             return;
         }
         emit openPage(id);
@@ -257,6 +256,7 @@ void Panes::fill() {
             const bool group = o.value("type").toString() == "group";
             auto *i = row(m_books, parent, o, group ? "IconGroup" : "IconBook");
             if (group) {
+                i->setText(0, i->text(0) + (o.value("collapsed").toBool() ? "   ▸" : "   ▾"));
                 QFont f = i->font(0);
                 f.setBold(true);
                 i->setFont(0, f);
@@ -274,13 +274,15 @@ void Panes::fill() {
         for (const QJsonObject &s : m_lib->children(m_book, {"section"})) {
             const QString sid = s.value("id").toString();
             auto *si = row(m_sections, nullptr, s, "IconSection");
-            if (s.value("collapsed").toBool()) si->setText(0, si->text(0) + "   ▸");
+            si->setText(0, si->text(0) + (s.value("collapsed").toBool() ? "   ▸" : "   ▾"));
             QFont f = si->font(0);
             f.setBold(true);
             si->setFont(0, f);
             for (const QJsonObject &p : m_lib->children(sid, {"page"})) {
                 auto *pi = row(m_sections, si, p, {});
-                if (p.value("kind").toString() == "pdf") pi->setIcon(0, th.icon("pdf", colorOf(sid)));
+                const QColor own(p.value("color").toString());
+                if (p.value("kind").toString() == "pdf") pi->setIcon(0, th.icon("pdf", own.isValid() ? own : colorOf(sid)));
+                else if (own.isValid()) pi->setIcon(0, Theme::dot(own, 9));
                 if (p.value("id").toString() == m_current) m_sections->setCurrentItem(pi);
             }
             si->setExpanded(!s.value("collapsed").toBool());
@@ -370,6 +372,7 @@ void Panes::menu(const QString &id, const QPoint &at) {
     if (type == "bag" || type == "group") { add("book", "New book"); add("group", "New book group"); }
     if (type == "book") add("section", "New section");
     if (type == "section") {
+        m.addAction("Section summary", this, [this, id] { emit openPage(id); });
         add("page", "New page");
         m.addAction("New PDF page…", this, [this, id] { emit addPdf(id); });
     }

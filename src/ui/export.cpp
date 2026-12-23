@@ -44,7 +44,12 @@ static QList<Cell> exportCells(const PageView &v, const QList<PdfRect> &pdfs, co
     for (const QJsonObject &o : d.images) add(imageRect(o));
     for (const PdfRect &r : pdfs) add(r.rect);
     QList<QPair<int, int>> list(used.begin(), used.end());
-    std::sort(list.begin(), list.end()); // column first: 1 4 7 …
+    // in the order of the numbers on the sheets
+    int columns = 6;
+    for (const auto &c : std::as_const(list)) columns = std::max(columns, c.first + 1);
+    std::sort(list.begin(), list.end(), [columns](const QPair<int, int> &a, const QPair<int, int> &b) {
+        return sheetNumber(a.first, a.second, columns) < sheetNumber(b.first, b.second, columns);
+    });
     for (const auto &c : list) out << Cell{QRectF(c.first * cell.width(), c.second * cell.height(), cell.width(), cell.height()), false, -1};
     return out;
 }
@@ -58,8 +63,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
     const QList<PdfRect> pdfs = pdfRects(d.pdfs, v.isPdfPage());
 
     // text laid out for white paper
-    const QString rule = v.paper().value("rule").toString();
-    const rich::Style style{QColor("#1d1d1f"), QColor("#8a6a10"), QColor("#6e6e73"), 18, ruleSpacing(rule)};
+    const rich::Style style{QColor("#1d1d1f"), QColor("#8a6a10"), QColor("#6e6e73"), 18, kTextLine};
     struct Text { std::unique_ptr<QTextDocument> doc; QPointF at; };
     std::vector<Text> texts;
     QHash<QString, double> heights;

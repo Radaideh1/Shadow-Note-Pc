@@ -22,6 +22,8 @@ double ruleSpacing(const QString &r) {
     return m.value(r, 28);
 }
 
+int sheetNumber(int column, int row, int columns) { return (row / 2) * columns * 2 + column * 2 + row % 2 + 1; }
+
 QString ruleKind(const QString &r) {
     if (r.startsWith("lines")) return "lines";
     if (r.startsWith("grid")) return "grid";

@@ -314,6 +314,11 @@ void MainWindow::buildTopBar() {
         m_buttons.insert(key, b);
         m_icons << qMakePair(b, icon);
     };
+    top("read", "read", "Reading mode: look without changing anything", [this] {
+        view()->setReadOnly(!view()->readOnly());
+        syncButtons();
+    });
+    m_buttons.value("read")->setCheckable(true);
     top("search", "search", "Search (Ctrl+F)", [this] {
         view()->save();
         SearchDialog d(m_lib, this);
@@ -503,11 +508,20 @@ void MainWindow::buildRibbon() {
     // ---- Draw
     page();
     button("type", "type", "Type", "Type", [this] { setTool(Tool::Type); }, true);
-    button("lasso", "lasso", "Lasso", "Select by drawing around", [this] { setTool(Tool::Lasso); }, true);
-    auto *er = button("eraser", "eraser", "Eraser", "Eraser (click again for options)", [] {}, true);
-    connect(er, &QToolButton::clicked, this, [this, er] {
-        if (m_tools.tool != Tool::Eraser) { setTool(Tool::Eraser); return; }
-        er->setChecked(true);
+    button("lasso", "lasso", "Lasso", "Select by drawing around (press again to stop)", [this] {
+        setTool(m_tools.tool == Tool::Lasso ? Tool::Type : Tool::Lasso);
+    }, true);
+    // the small arrow beside a tool opens its choices
+    auto options = [&](const QString &tip) {
+        auto *b = button({}, {}, QString::fromUtf8("▾"), tip, [] {});
+        b->setObjectName("arrow");
+        return b;
+    };
+    auto *er = button("eraser", "eraser", "Eraser", "Eraser (press again to stop)", [this] {
+        setTool(m_tools.tool == Tool::Eraser ? Tool::Type : Tool::Eraser);
+    }, true);
+    auto *erMore = options("Eraser choices");
+    connect(erMore, &QToolButton::clicked, this, [this, er] {
         QMenu m(this);
         auto opt = [&](const QString &text, bool on, std::function<void()> fn) {
             QAction *a = m.addAction(text, this, fn);
@@ -530,6 +544,13 @@ void MainWindow::buildRibbon() {
     m_penRow->setContentsMargins(0, 0, 0, 0);
     m_penRow->setSpacing(0);
     row->addWidget(pens);
+    auto *penMore = options("Colour and thickness of the pen in hand");
+    connect(penMore, &QToolButton::clicked, this, [this] {
+        const int i = std::clamp(m_tools.pen, 0, int(m_penButtons.size()) - 1);
+        setTool(m_tools.tool == Tool::Shape ? Tool::Shape : Tool::Pen, i);
+        penEditor(i);
+        syncButtons();
+    });
     auto *add = button({}, "plus", {}, "Add a pen or highlighter", [] {});
     connect(add, &QToolButton::clicked, this, [this, add] {
         QMenu m(this);
@@ -549,13 +570,14 @@ void MainWindow::buildRibbon() {
         m.exec(add->mapToGlobal(QPoint(0, add->height())));
     });
     row->addWidget(separator());
-    auto *shape = button("shape", "shape", "Shape", "Shapes (click again to choose)", [] {}, true);
-    connect(shape, &QToolButton::clicked, this, [this, shape] {
-        if (m_tools.tool != Tool::Shape) { setTool(Tool::Shape); return; }
-        shape->setChecked(true);
+    auto *shape = button("shape", "shape", "Shape", "Shapes (press again to stop)", [this] {
+        setTool(m_tools.tool == Tool::Shape ? Tool::Type : Tool::Shape);
+    }, true);
+    auto *shapeMore = options("Which shape");
+    connect(shapeMore, &QToolButton::clicked, this, [this, shape] {
         QMenu m(this);
         for (const auto &s : QList<QPair<QString, QString>>{{"line", "Line"}, {"arrow", "Arrow"}, {"rectangle", "Rectangle"}, {"ellipse", "Circle"}})
-            m.addAction(Theme::get().icon(s.first), s.second, this, [this, id = s.first] { m_tools.shape = id; });
+            m.addAction(Theme::get().icon(s.first), s.second, this, [this, id = s.first] { m_tools.shape = id; setTool(Tool::Shape); });
         m.exec(shape->mapToGlobal(QPoint(0, shape->height())));
     });
     button("ruler", "ruler", "Ruler", "Ruler", [this] {
@@ -645,10 +667,6 @@ void MainWindow::buildRibbon() {
     button({}, "fit", "Fit", "One A4 page across (Ctrl+0)", [this] { view()->fitWidth(); });
     row->addWidget(separator());
     button({}, "print", "Print / PDF", "Print or save as PDF (Ctrl+P)", [this] { print(); });
-    button("read", "read", "Reading mode", "Look without changing anything", [this] {
-        view()->setReadOnly(!view()->readOnly());
-        syncButtons();
-    }, true);
 
     connect(m_tabs, &QTabBar::currentChanged, m_stack, &QStackedWidget::setCurrentIndex);
     rebuildPenButtons();
@@ -682,9 +700,8 @@ void MainWindow::rebuildPenButtons() {
         b->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(b, &QToolButton::customContextMenuRequested, this, [this, i] { penEditor(i); });
         connect(b, &QToolButton::clicked, this, [this, i] {
-            if ((m_tools.tool == Tool::Pen || m_tools.tool == Tool::Shape) && m_tools.pen == i) {
-                penEditor(i);
-                syncButtons();
+            if (m_tools.tool == Tool::Pen && m_tools.pen == i) {
+                setTool(Tool::Type); // pressed again: the pen is put down
             } else {
                 setTool(m_tools.tool == Tool::Shape ? Tool::Shape : Tool::Pen, i);
             }

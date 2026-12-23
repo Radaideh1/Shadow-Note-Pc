@@ -36,6 +36,12 @@ All phases 0–9 of the handoff have a first implementation. "Tested" means cove
 - Pages are opened on the main thread (2000 strokes take about 50 ms); saving and reading sync messages are not.
 - A page saved in the last moment before a crash or power cut can be lost (it is written just after).
 
+## Changed from the spec (asked by the owner)
+
+- A4 sheets are numbered in pairs of rows (1 over 2, then 3 over 4), not down three rows; the board has an even number of rows.
+- Line height of text does not follow the ruling.
+- A click on a section opens or closes it; its summary is in the right-click menu.
+
 ## Next
 
 1. Try with a copy of the real `shadow-data` and sync with the iPad.

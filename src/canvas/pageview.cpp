@@ -319,12 +319,9 @@ QColor PageView::inkColor() const {
 }
 
 rich::Style PageView::textStyle() const {
-    const QString rule = m_paper.value("rule").toString("lines-college");
-    double lh = ruleSpacing(rule);
-    if (ruleKind(rule) == "grid" && lh < 24) lh *= 2;
     const QColor a = Theme::get().accent();
     const QColor accent = m_pdfPage || lightPage() ? a.darker(135) : a;
-    return {inkColor(), accent, QColor(lightPage() || m_pdfPage ? "#6e6e73" : "#9a9aa2"), m_tools->textSize, lh};
+    return {inkColor(), accent, QColor(lightPage() || m_pdfPage ? "#6e6e73" : "#9a9aa2"), m_tools->textSize, kTextLine};
 }
 
 void PageView::open(const QString &id) {
@@ -500,7 +497,7 @@ void PageView::layoutBoard() {
     } else {
         const QSizeF cell = a4Cell(m_paper);
         m_board = QSizeF(std::max(6 * cell.width(), std::ceil((mx - 1) / cell.width()) * cell.width()),
-                         std::max(3 * cell.height(), std::ceil((my - 1) / cell.height()) * cell.height()));
+                         std::max(4.0, 2 * std::ceil((my - 1) / cell.height() / 2)) * cell.height());
         setAlignment(Qt::AlignLeft | Qt::AlignTop);
     }
     m_scene.setSceneRect(QRectF(QPointF(0, 0), m_board));
@@ -1328,7 +1325,17 @@ void PageView::buildCard() {
     auto *head = new QToolButton(m_card);
     head->setText(QString("Section summary %1").arg(m_card->property("open").toBool() ? "▸" : "▾"));
     head->setFocusPolicy(Qt::NoFocus);
-    l->addWidget(head);
+    auto *top = new QHBoxLayout;
+    top->addWidget(head);
+    top->addStretch();
+    auto *shut = new QToolButton(m_card);
+    shut->setText("✕");
+    shut->setToolTip("Close the summary");
+    shut->setFocusPolicy(Qt::NoFocus);
+    shut->setCursor(Qt::PointingHandCursor);
+    connect(shut, &QToolButton::clicked, m_card, &QWidget::hide);
+    top->addWidget(shut);
+    l->addLayout(top);
     auto *body = new QWidget(m_card);
     auto *bl = new QVBoxLayout(body);
     bl->setContentsMargins(0, 0, 0, 0);
@@ -1437,7 +1444,7 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     paintRules(*g, area, m_paper, false);
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
-        const int rows = std::max(1, int(std::ceil(m_board.height() / cell.height())));
+        const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));
         QPen pen(QColor(140, 140, 150, 130), 1, Qt::DashLine);
         pen.setCosmetic(true);
         g->setPen(pen);
@@ -1450,7 +1457,7 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
         for (int c = int(area.left() / cell.width()); c * cell.width() < area.right(); ++c)
             for (int r = int(area.top() / cell.height()); r * cell.height() < area.bottom(); ++r)
                 g->drawText(QRectF((c + 1) * cell.width() - 90, (r + 1) * cell.height() - 44, 78, 34),
-                            Qt::AlignRight | Qt::AlignBottom, QString::number(c * rows + r + 1));
+                            Qt::AlignRight | Qt::AlignBottom, QString::number(sheetNumber(c, r, columns)));
     }
     g->setRenderHint(QPainter::Antialiasing, true);
 }

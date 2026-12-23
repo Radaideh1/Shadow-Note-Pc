@@ -16,6 +16,10 @@ constexpr double kA4W = 794, kA4H = 1123;
 constexpr double kPdfGap = 22, kPdfHeader = 36;
 
 double ruleSpacing(const QString &rule);
+/// The height of a line of text. It is the same on every paper: ruling is only a background.
+constexpr double kTextLine = 28;
+/// Which sheet number a column and row of the board carry: 1 under 2, then the next column (3 over 4).
+int sheetNumber(int column, int row, int columns);
 QString ruleKind(const QString &rule); // "", "lines", "grid", "dots"
 QList<QPair<QString, QString>> ruleStyles();
 QColor ruleColor(const QString &name);

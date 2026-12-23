@@ -164,6 +164,7 @@ QMainWindow, QDialog { background: @bg; }
 #sections { background: @pane; border: 0; border-right: 1px solid @line; }
 #rail { background: @rib; border-right: 1px solid @line; }
 #paneHead { font-size: 15px; font-weight: 700; padding: 12px 10px 6px 12px; }
+QToolButton#arrow { padding: 5px 3px; color: @mute; }
 #adder { border: 1px solid @line; padding: 6px 4px; font-weight: 600; }
 #adder:hover { background: @hov; border-color: @acc; }
 #adder[main="true"] { background: @acc; color: @onacc; border-color: @acc; }
@@ -185,7 +186,7 @@ QPushButton#flat { border-color: @line; padding: 6px 12px; }
 QTabBar { background: transparent; }
 QTabBar::tab { background: transparent; color: @mute; padding: 9px 16px; border: 0; border-bottom: 2px solid transparent; }
 QTabBar::tab:selected { color: @ink; border-bottom: 2px solid @acc; font-weight: 600; }
-QMenu { background: @pane2; border: 1px solid @line; border-radius: 8px; padding: 5px; }
+QMenu { background: @pane2; border: 1px solid @line; padding: 5px; }
 QMenu::item { padding: 6px 26px 6px 22px; border-radius: 5px; }
 QMenu::item:selected { background: @hov; }
 QMenu::item:disabled { color: @mute; }
