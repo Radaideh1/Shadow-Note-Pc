@@ -1,0 +1,180 @@
+#include "pickers.h"
+#include "canvas/paint.h"
+#include "theme.h"
+#include <QColorDialog>
+#include <QGridLayout>
+#include <QLabel>
+#include <QPainter>
+#include <QPushButton>
+#include <QToolButton>
+#include <QWidgetAction>
+
+namespace sn::pick {
+
+static void put(QMenu &m, QWidget *w) {
+    auto *a = new QWidgetAction(&m);
+    a->setDefaultWidget(w);
+    m.addAction(a);
+}
+
+/// A button showing one drawing, with the name under it when there is one.
+static QToolButton *tile(const QPixmap &px, const QString &name, const QString &tip, bool current) {
+    auto *b = new QToolButton;
+    b->setObjectName("tile");
+    b->setIcon(QIcon(px));
+    b->setIconSize(px.size() / px.devicePixelRatio());
+    b->setToolTip(tip);
+    b->setCheckable(true);
+    b->setChecked(current);
+    b->setFocusPolicy(Qt::NoFocus);
+    b->setCursor(Qt::PointingHandCursor);
+    if (!name.isEmpty()) {
+        b->setText(QString(name).replace("&", "&&"));
+        b->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+    }
+    return b;
+}
+
+static QPixmap canvas(const QSize &size) {
+    QPixmap px(size * 2);
+    px.setDevicePixelRatio(2);
+    px.fill(Qt::transparent);
+    return px;
+}
+
+void heading(QMenu &m, const QString &text) {
+    auto *l = new QLabel(text);
+    l->setObjectName("menuHead");
+    put(m, l);
+}
+
+static QPixmap swatch(const QColor &c) {
+    QPixmap px = canvas({30, 30});
+    QPainter g(&px);
+    g.setRenderHint(QPainter::Antialiasing);
+    g.setPen(QPen(QColor(128, 128, 128, 150), 1));
+    g.setBrush(c.isValid() ? QBrush(c) : QBrush(Qt::NoBrush));
+    g.drawRoundedRect(QRectF(1, 1, 28, 28), 8, 8);
+    if (!c.isValid()) {
+        g.setPen(QPen(QColor("#e5534b"), 2));
+        g.drawLine(QPointF(7, 23), QPointF(23, 7));
+    }
+    return px;
+}
+
+void swatches(QMenu &m, const QList<Choice> &choices, const QString &current, int columns,
+              std::function<void(const QString &)> chosen) {
+    auto *w = new QWidget;
+    auto *grid = new QGridLayout(w);
+    grid->setContentsMargins(6, 2, 6, 4);
+    grid->setSpacing(3);
+    for (int i = 0; i < choices.size(); ++i) {
+        const Choice &c = choices[i];
+        auto *b = tile(swatch(c.color), {}, c.name, c.value.compare(current, Qt::CaseInsensitive) == 0);
+        QObject::connect(b, &QToolButton::clicked, &m, [&m, chosen, v = c.value] { m.close(); chosen(v); });
+        grid->addWidget(b, i / columns, i % columns);
+    }
+    put(m, w);
+}
+
+void customColor(QMenu &m, QWidget *parent, const QColor &start, std::function<void(const QString &)> chosen) {
+    m.addAction("Custom colour…", parent, [parent, start, chosen] {
+        const QColor c = QColorDialog::getColor(start.isValid() ? start : QColor(Qt::white), parent, "Colour");
+        if (c.isValid()) chosen(c.name());
+    });
+}
+
+static QPixmap sheet(const QJsonObject &paper, const QColor &bg, const QSize &size) {
+    QPixmap px = canvas(size);
+    QPainter g(&px);
+    g.setRenderHint(QPainter::Antialiasing);
+    g.setPen(Qt::NoPen);
+    g.setBrush(bg);
+    g.drawRoundedRect(QRectF(QPointF(0, 0), size), 7, 7);
+    g.setClipRect(QRectF(QPointF(0, 0), size).adjusted(1, 1, -1, -1));
+    g.setRenderHint(QPainter::Antialiasing, false);
+    // a piece of the real page, shrunk so a few lines show, drawn stronger to be seen at this size
+    g.scale(0.55, 0.55);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, true);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, true);
+    g.resetTransform();
+    g.setClipping(false);
+    g.setRenderHint(QPainter::Antialiasing);
+    g.setBrush(Qt::NoBrush);
+    g.setPen(QPen(QColor(128, 128, 128, 140), 1));
+    g.drawRoundedRect(QRectF(0.5, 0.5, size.width() - 1, size.height() - 1), 7, 7);
+    return px;
+}
+
+void paperStyles(QMenu &m, const QJsonObject &paper, std::function<void(const QString &)> chosen) {
+    const Theme &th = Theme::get();
+    const QColor own(paper.value("bg").toString());
+    const QColor bg = own.isValid() ? own : th.c(th.p().paper);
+    auto *w = new QWidget;
+    auto *grid = new QGridLayout(w);
+    grid->setContentsMargins(6, 2, 6, 4);
+    grid->setSpacing(4);
+    int i = 0;
+    for (const auto &r : ruleStyles()) {
+        QJsonObject p = paper;
+        p.insert("rule", r.first);
+        auto *b = tile(sheet(p, bg, {96, 62}), r.second, r.second, paper.value("rule").toString("lines-college") == r.first);
+        QObject::connect(b, &QToolButton::clicked, &m, [&m, chosen, v = r.first] { m.close(); chosen(v); });
+        grid->addWidget(b, i / 3, i % 3);
+        ++i;
+    }
+    put(m, w);
+}
+
+QPixmap themeCard(const char *id, bool current, const QSize &size) {
+    const Theme &th = Theme::get();
+    const Palette *p = &palettes()[0];
+    for (const Palette &x : palettes())
+        if (QString(x.id) == id) p = &x;
+    QPixmap px = canvas(size);
+    QPainter g(&px);
+    g.setRenderHint(QPainter::Antialiasing);
+    const double w = size.width(), h = size.height();
+    QPainterPath clip;
+    clip.addRoundedRect(QRectF(0, 0, w, h), 9, 9);
+    g.setClipPath(clip);
+    g.fillRect(QRectF(0, 0, w, h), th.c(p->paper));
+    g.fillRect(QRectF(0, 0, w, h * 0.2), th.c(p->rib));
+    g.fillRect(QRectF(0, h * 0.2, w * 0.3, h), th.c(p->pane));
+    g.fillRect(QRectF(w * 0.04, h * 0.3, w * 0.22, h * 0.1), th.c(p->selb));
+    g.fillRect(QRectF(w * 0.4, h * 0.36, w * 0.48, h * 0.07), th.c(p->ink));
+    g.fillRect(QRectF(w * 0.4, h * 0.52, w * 0.4, h * 0.06), th.c(p->mute));
+    g.fillRect(QRectF(w * 0.4, h * 0.72, w * 0.22, h * 0.12), th.accent());
+    g.setClipping(false);
+    g.setBrush(Qt::NoBrush);
+    g.setPen(current ? QPen(th.accent(), 3) : QPen(QColor(128, 128, 128, 140), 1));
+    g.drawRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), 8, 8);
+    return px;
+}
+
+void themes(QMenu &m, std::function<void(const QString &)> chosen) {
+    auto *w = new QWidget;
+    auto *grid = new QGridLayout(w);
+    grid->setContentsMargins(6, 4, 6, 4);
+    grid->setSpacing(4);
+    int i = 0;
+    for (const Palette &p : palettes()) {
+        const bool current = Theme::get().mode() == p.id;
+        auto *b = tile(themeCard(p.id, current), p.name, p.name, current);
+        QObject::connect(b, &QToolButton::clicked, &m, [&m, chosen, v = QString(p.id)] { m.close(); chosen(v); });
+        grid->addWidget(b, i / 4, i % 4);
+        ++i;
+    }
+    put(m, w);
+}
+
+QList<Choice> named(const QStringList &hexAndNames) {
+    QList<Choice> out;
+    for (const QString &s : hexAndNames) {
+        const QString hex = s.section('|', 0, 0);
+        out << Choice{hex, s.section('|', 1), QColor(hex)};
+    }
+    return out;
+}
+
+} // namespace sn::pick

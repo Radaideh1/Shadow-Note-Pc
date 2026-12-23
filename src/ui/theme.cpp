@@ -2,6 +2,9 @@
 #include "core/library.h"
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
+#include <QMap>
+#include <QtEndian>
 #include <QFontDatabase>
 #include <QHash>
 #include <QJsonArray>
@@ -27,10 +30,81 @@ const QList<Palette> &palettes() {
 
 bool isLight(const QColor &c) { return 0.299 * c.redF() + 0.587 * c.greenF() + 0.114 * c.blueF() > 0.55; }
 
+// Arabic letters on both sides of a change of colour are kept joined with the invisible joiners
+// (see rich::join). A font without them makes Qt fetch them from another font, which breaks the word
+// again, so they are added to the font's character map in memory, pointing at the empty space glyph.
+static QByteArray withJoiners(const QByteArray &font) {
+    auto u16 = [&](qsizetype at) { return at + 2 <= font.size() ? qFromBigEndian<quint16>(font.constData() + at) : quint16(0); };
+    auto u32 = [&](qsizetype at) { return at + 4 <= font.size() ? qFromBigEndian<quint32>(font.constData() + at) : quint32(0); };
+    qsizetype record = -1, cmap = 0;
+    for (int i = 0, n = u16(4); i < n; ++i)
+        if (font.mid(12 + 16 * i, 4) == "cmap") { record = 12 + 16 * i; cmap = u32(record + 8); }
+    if (record < 0) return font;
+    qsizetype sub = 0;
+    for (int i = 0, n = u16(cmap + 2); i < n; ++i) {
+        const qsizetype at = cmap + u32(cmap + 8 + 8 * i);
+        if (u16(at) == 4) sub = at;
+    }
+    if (!sub) return font;
+    QMap<quint16, quint16> glyphs;
+    const int segs = u16(sub + 6) / 2;
+    const qsizetype ends = sub + 14, starts = ends + 2 * segs + 2, deltas = starts + 2 * segs, ranges = deltas + 2 * segs;
+    for (int i = 0; i < segs; ++i)
+        for (int c = u16(starts + 2 * i); c <= u16(ends + 2 * i) && c < 0xFFFF; ++c) {
+            const quint16 ro = u16(ranges + 2 * i);
+            quint16 g = ro ? u16(ranges + 2 * i + ro + 2 * (c - u16(starts + 2 * i))) : quint16(c);
+            if (!ro || g) g = quint16(g + u16(deltas + 2 * i));
+            if (g) glyphs.insert(quint16(c), g);
+        }
+    if (glyphs.contains(0x200D) || !glyphs.contains(0x20)) return font;
+    glyphs.insert(0x200C, glyphs.value(0x20));
+    glyphs.insert(0x200D, glyphs.value(0x20));
+
+    struct Seg { quint16 start, end, delta; };
+    QList<Seg> out;
+    for (auto it = glyphs.constBegin(); it != glyphs.constEnd(); ++it) {
+        const quint16 delta = quint16(it.value() - it.key());
+        if (!out.isEmpty() && out.last().end + 1 == it.key() && out.last().delta == delta) out.last().end = it.key();
+        else out << Seg{it.key(), it.key(), delta};
+    }
+    out << Seg{0xFFFF, 0xFFFF, 1};
+    const int length = 16 + 8 * int(out.size());
+    if (length > 0xFFFF) return font;
+    QByteArray table;
+    auto put16 = [&](quint32 v) { table.append(char(v >> 8)); table.append(char(v)); };
+    auto put32 = [&](quint32 v) { put16(v >> 16); put16(v & 0xFFFF); };
+    put16(0); put16(2);                      // version, two records sharing one map
+    put16(0); put16(3); put32(20);
+    put16(3); put16(1); put32(20);
+    int pow = 1, log = 0;
+    while (pow * 2 <= out.size()) { pow *= 2; ++log; }
+    put16(4); put16(length); put16(0); put16(int(out.size()) * 2); put16(pow * 2); put16(log); put16(int(out.size() - pow) * 2);
+    for (const Seg &s : std::as_const(out)) put16(s.end);
+    put16(0);
+    for (const Seg &s : std::as_const(out)) put16(s.start);
+    for (const Seg &s : std::as_const(out)) put16(s.delta);
+    for (int i = 0; i < out.size(); ++i) put16(0);
+
+    QByteArray result = font;
+    while (result.size() % 4) result.append('\0');
+    const quint32 offset = quint32(result.size()), size = quint32(table.size());
+    while (table.size() % 4) table.append('\0');
+    quint32 sum = 0;
+    for (qsizetype i = 0; i < table.size(); i += 4) sum += qFromBigEndian<quint32>(table.constData() + i);
+    result += table;
+    qToBigEndian(sum, result.data() + record + 4);
+    qToBigEndian(offset, result.data() + record + 8);
+    qToBigEndian(size, result.data() + record + 12);
+    return result;
+}
+
 void loadFonts() {
     for (const QString &dir : {QStringLiteral(":/fonts"), QCoreApplication::applicationDirPath() + "/fonts"}) {
         const QDir d(dir);
-        for (const QString &f : d.entryList({"*.ttf", "*.otf"})) QFontDatabase::addApplicationFont(d.filePath(f));
+        for (const QString &f : d.entryList({"*.ttf", "*.otf"})) {
+            QFile file(d.filePath(f));
+            if (file.open(QIODevice::ReadOnly)) QFontDatabase::addApplicationFontFromData(withJoiners(file.readAll()));
+        }
     }
 }
 
@@ -60,6 +134,21 @@ QColor Theme::onAccent() const { return isLight(accent()) ? QColor(0x14, 0x14, 0
 void Theme::setMode(const QString &id) { m_prefs.setValue("theme/mode", id); emit changed(); }
 void Theme::setAccent(const QString &hex) { m_prefs.setValue("theme/accent", hex); emit changed(); }
 
+QPalette Theme::palette() const {
+    const Palette &x = p();
+    QPalette q;
+    const std::pair<QPalette::ColorRole, QColor> roles[]{
+        {QPalette::Window, c(x.bg)}, {QPalette::WindowText, c(x.ink)}, {QPalette::Base, c(x.pane2)},
+        {QPalette::AlternateBase, c(x.pane)}, {QPalette::Text, c(x.ink)}, {QPalette::Button, c(x.rib)},
+        {QPalette::ButtonText, c(x.ink)}, {QPalette::ToolTipBase, c(x.pane2)}, {QPalette::ToolTipText, c(x.ink)},
+        {QPalette::PlaceholderText, c(x.mute)}, {QPalette::Highlight, accent()}, {QPalette::HighlightedText, onAccent()},
+        {QPalette::Link, accent()}, {QPalette::Mid, c(x.line)}, {QPalette::Dark, c(x.line)},
+        {QPalette::Light, c(x.hov)}, {QPalette::Midlight, c(x.selb)}, {QPalette::Shadow, c(x.line)}};
+    for (const auto &r : roles) q.setColor(r.first, r.second);
+    for (auto role : {QPalette::WindowText, QPalette::Text, QPalette::ButtonText}) q.setColor(QPalette::Disabled, role, c(x.mute));
+    return q;
+}
+
 QString Theme::styleSheet() const {
     const Palette &x = p();
     auto h = [](QRgb v) { return QColor::fromRgb(v).name(); };
@@ -73,11 +162,17 @@ QMainWindow, QDialog { background: @bg; }
 #bags { background: @pane; border: 0; border-right: 1px solid @line; }
 #books { background: @pane2; border: 0; border-right: 1px solid @line; }
 #sections { background: @pane; border: 0; border-right: 1px solid @line; }
-#paneHead { color: @mute; font-weight: 600; padding: 8px 10px 4px 10px; }
-QTreeWidget { outline: 0; show-decoration-selected: 0; selection-background-color: transparent; selection-color: @ink; }
-QTreeWidget::item { min-height: 30px; border-radius: 6px; padding: 1px 2px; }
+#rail { background: @rib; border-right: 1px solid @line; }
+#paneHead { font-size: 15px; font-weight: 700; padding: 12px 10px 6px 12px; }
+#adder { border: 1px solid @line; padding: 6px 4px; font-weight: 600; }
+#adder:hover { background: @hov; border-color: @acc; }
+#adder[main="true"] { background: @acc; color: @onacc; border-color: @acc; }
+#grip { background: @pane; border-right: 1px solid @line; }
+#grip:hover, QSplitter::handle:hover { background: @acc; }
+QTreeWidget { outline: 0; show-decoration-selected: 0; selection-background-color: transparent; selection-color: @ink; padding: 0 4px; }
+QTreeWidget::item { min-height: 34px; border-radius: 7px; padding: 1px 4px; border-left: 3px solid transparent; }
 QTreeWidget::item:hover { background: @hov; }
-QTreeWidget::item:selected { background: @selb; color: @ink; }
+QTreeWidget::item:selected { background: @selb; color: @ink; border-left: 3px solid @acc; }
 QTreeWidget::branch, QTreeWidget::branch:selected, QTreeWidget::branch:hover { background: transparent; }
 QToolButton, QPushButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; }
 QToolButton:hover, QPushButton:hover { background: @hov; }
@@ -112,6 +207,15 @@ QSplitter::handle { background: @line; }
 #floatBar, #card, #toast, #wheel { background: @pane2; border: 1px solid @line; border-radius: 10px; }
 #toast { padding: 9px 16px; }
 #mute { color: @mute; }
+#menuHead { color: @mute; font-weight: 700; font-size: 12px; padding: 7px 10px 2px 10px; }
+QToolButton#tile { padding: 3px; border: 2px solid transparent; border-radius: 10px; font-size: 11px; }
+QToolButton#tile:hover { background: @hov; }
+QToolButton#tile:checked { background: @selb; border-color: @acc; }
+QDialog QTabWidget::pane { border: 1px solid @line; border-radius: 10px; background: @bg; top: -1px; }
+QDialog QPushButton#flat:hover { border-color: @acc; }
+QCheckBox { spacing: 9px; padding: 3px 0; }
+QCheckBox::indicator { width: 17px; height: 17px; border-radius: 5px; border: 1px solid @mute; background: @pane2; }
+QCheckBox::indicator:checked { background: @acc; border-color: @acc; image: url(:/icons/check.svg); }
 )");
     const QList<QPair<QString, QString>> map{
         {"@onacc", onAccent().name()}, {"@acc", accent().name()}, {"@bg", h(x.bg)}, {"@pane2", h(x.pane2)},
@@ -123,6 +227,7 @@ QSplitter::handle { background: @line; }
 
 static QString iconBody(const QString &name) {
     static const QHash<QString, QString> m{
+        {"menu", "<path d='M4 6h16M4 12h16M4 18h16' stroke-width='2'/>"},
         {"undo", "<path d='M8 6 4 10l4 4'/><path d='M4 10h10a6 6 0 0 1 0 12h-3'/>"},
         {"redo", "<path d='m16 6 4 4-4 4'/><path d='M20 10H10a6 6 0 0 0 0 12h3'/>"},
         {"bold", "<path d='M7 5h6a3.5 3.5 0 0 1 0 7H7zM7 12h7a3.5 3.5 0 0 1 0 7H7z' stroke-width='2.4'/>"},

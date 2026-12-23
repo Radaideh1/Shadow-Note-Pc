@@ -4,6 +4,7 @@
 #include <QIcon>
 #include <QJsonObject>
 #include <QObject>
+#include <QPalette>
 #include <QPixmap>
 #include <QSettings>
 
@@ -36,6 +37,8 @@ public:
     void setAccent(const QString &hex);
     static QList<QPair<QString, QString>> accents();
     QString styleSheet() const;
+    /// The same colours for everything a style sheet does not reach (dialogs, check boxes, tabs).
+    QPalette palette() const;
 
     /// A thin-line icon by name, drawn in the theme's ink (or the given colour).
     QIcon icon(const QString &name, const QColor &color = {}) const;

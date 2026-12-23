@@ -6,7 +6,7 @@
 #include <QWidget>
 
 class QLabel;
-class QSplitter;
+class QHBoxLayout;
 
 namespace sn {
 
@@ -51,13 +51,14 @@ signals:
 
 private:
     void fill();
+    void addSectionAndPage(const QString &bookId);
     Tree *column(const QString &name, const QString &title, QLabel **head, QWidget **box);
     QColor colorOf(const QString &id) const;
     void moveDialog(const QString &id);
     void drop(const QString &id, const QString &target, int where);
 
     Library *m_lib;
-    QSplitter *m_split;
+    QHBoxLayout *m_row;
     Tree *m_bags, *m_books, *m_sections;
     QWidget *m_bagsBox, *m_booksBox, *m_sectionsBox;
     QLabel *m_bagsHead, *m_booksHead, *m_sectionsHead;

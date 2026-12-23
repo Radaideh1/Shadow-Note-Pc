@@ -13,6 +13,10 @@
 #include <QFontDatabase>
 #include <QStandardPaths>
 #include <QDir>
+#include <QDialog>
+#include <QGraphicsItem>
+#include <QInputDialog>
+#include <QTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QPainter>
@@ -131,14 +135,16 @@ int main(int argc, char **argv) {
     // ---- typing Arabic and English
     check(tool("Type"), "Type tool");
     QTest::mouseClick(view->viewport(), Qt::LeftButton, {}, at(90, 125));
-    check(view->scene()->focusItem() != nullptr, "a click starts a text box");
+    check(view->scene()->focusItem() == nullptr && count("blocks") == 0, "a click on empty paper makes no box");
     auto type = [&](const QString &text) {
         for (const QChar ch : text) {
             QKeyEvent press(QEvent::KeyPress, 0, Qt::NoModifier, QString(ch));
             QApplication::sendEvent(view, &press);
         }
     };
-    type("Karnaugh maps reduce boolean expressions");
+    type("K");
+    check(view->scene()->focusItem() != nullptr, "the first letter makes the box");
+    type("arnaugh maps reduce boolean expressions");
     QTest::keyClick(view, Qt::Key_Return);
     type(QString::fromUtf8("خرائط كارنوف تبسّط التعابير المنطقية"));
     QTest::qWait(100);
@@ -147,6 +153,37 @@ int main(int argc, char **argv) {
     check(html.contains("Karnaugh") && html.contains(QString::fromUtf8("خرائط")) && html.count("data-id=") == 2,
           "both lines saved, each with its own id");
     view->scene()->clearFocus();
+
+    // ---- a box is moved by dragging it, not only by its handle
+    {
+        const QJsonObject was = doc().value("blocks").toArray().at(0).toObject();
+        const double x = was.value("x").toDouble(), y = was.value("y").toDouble();
+        drag({{x + 60, y + 12}, {x + 160, y + 72}});
+        const QJsonObject now = doc().value("blocks").toArray().at(0).toObject();
+        check(std::abs(now.value("x").toDouble() - x - 100) < 3 && std::abs(now.value("y").toDouble() - y - 60) < 3, "a text box is dragged from anywhere");
+        view->undo();
+        QTest::keyClick(view, Qt::Key_Escape);
+    }
+
+    // ---- colouring part of an Arabic word keeps it joined, and nothing hidden is saved
+    {
+        const sn::rich::Style st{Qt::black, Qt::darkYellow, Qt::gray, 40, 60};
+        QTextDocument d;
+        sn::rich::load(&d, QString::fromUtf8("<div dir=\"auto\" data-id=\"q\">محمد</div>"), st);
+        const double plainWidth = d.idealWidth();
+        QTextCursor c(&d);
+        c.setPosition(1);
+        c.setPosition(3, QTextCursor::KeepAnchor);
+        QTextCharFormat red;
+        red.setForeground(QColor("#e5534b"));
+        c.mergeCharFormat(red);
+        const double apart = d.idealWidth();
+        check(sn::rich::join(&d) && !sn::rich::join(&d), "joiners go in once");
+        check(std::abs(d.idealWidth() - plainWidth) < 1.5 && std::abs(apart - plainWidth) > 3,
+              QString("part-coloured word keeps its shape (%1 %2 %3)").arg(plainWidth).arg(apart).arg(d.idealWidth()));
+        const QString saved = sn::rich::save(&d);
+        check(!saved.contains(QChar(0x200D)) && sn::rich::plain(d.toPlainText()) == QString::fromUtf8("محمد"), "the joiners are never saved or copied");
+    }
 
     // ---- ink
     check(tool("Pen 2"), "pick the red pen");
@@ -203,7 +240,7 @@ int main(int argc, char **argv) {
         auto *panes = w.findChild<sn::Panes *>();
         w.resize(820, 860);
         QTest::qWait(300);
-        check(w.width() < 1000 && panes->parentWidget() == w.centralWidget() && !panes->isVisible(), "narrow: columns get out of the way");
+        check(w.width() < 1000 && !panes->isVisible(), "narrow: columns get out of the way");
         for (QToolButton *b : w.findChildren<QToolButton *>())
             if (b->toolTip() == "Show or hide the columns") { b->click(); break; }
         QTest::qWait(200);
@@ -215,7 +252,45 @@ int main(int argc, char **argv) {
         view->scene()->clearFocus();
         w.resize(1400, 860);
         QTest::qWait(300);
-        check(panes->parentWidget() != w.centralWidget() && panes->isVisible(), "wide again: columns beside the page");
+        check(panes->isVisible() && view->mapTo(&w, QPoint()).x() >= panes->mapTo(&w, QPoint()).x() + panes->width(), "wide again: columns beside the page");
+    }
+
+    // ---- collapsing the columns leaves no empty space, and a new book is ready to write in
+    {
+        auto *panes = w.findChild<sn::Panes *>();
+        auto click = [&](const QString &tip) {
+            for (QToolButton *b : w.findChildren<QToolButton *>())
+                if (b->toolTip() == tip) { b->click(); break; }
+            QTest::qWait(200);
+        };
+        auto gap = [&] { return view->mapTo(&w, QPoint()).x() - (panes->mapTo(&w, QPoint()).x() + panes->width()); };
+        const int wide = view->width();
+        click("Show or hide bags and books");
+        check(panes->isVisible() && gap() <= 0 && view->width() > wide + 250, QString("sections only: the page takes the room (gap %1)").arg(gap()));
+        shot("15-sections-only");
+        click("Show or hide the columns");
+        check(!panes->isVisible() && view->mapTo(&w, QPoint()).x() < 60, "columns hidden: only the narrow rail remains");
+        shot("16-hidden");
+        click("Show or hide the columns");
+        click("Show or hide bags and books");
+        check(panes->isVisible() && view->width() == wide, "columns back as they were");
+
+        const QString kept = view->pageId();
+        QTimer::singleShot(300, &w, [] {
+            if (auto *d = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) { d->setTextValue("Networks"); d->accept(); }
+        });
+        panes->newItem("book", bag);
+        QTest::qWait(300);
+        const QString made = panes->book();
+        const auto secs = lib.children(made, {"section"});
+        check(lib.item(made).value("title").toString() == "Networks" && secs.size() == 1
+                  && lib.children(secs.first().value("id").toString(), {"page"}).size() == 1
+                  && view->pageId() == lib.children(secs.first().value("id").toString(), {"page"}).first().value("id").toString(),
+              "a new book comes with a section and an open page");
+        lib.remove(made);
+        QTest::qWait(200);
+        view->open(kept);
+        panes->reveal(kept);
     }
 
     // ---- shapes
@@ -236,6 +311,44 @@ int main(int argc, char **argv) {
     check(QApplication::clipboard()->text() == "nlink:" + page, "page link copied");
     view->pasteLink();
     check(count("blocks") == 2, "link pin pasted");
+    {
+        // pasting with the cursor in a line puts the link in that line
+        sn::TextBox *box = nullptr;
+        for (QGraphicsItem *i : view->scene()->items())
+            if (auto *t = dynamic_cast<sn::TextBox *>(i); t && t->toPlainText().contains("Karnaugh")) box = t;
+        box->setFocus();
+        QTextCursor c = box->textCursor();
+        c.movePosition(QTextCursor::End);
+        box->setTextCursor(c);
+        view->paste();
+        QTest::qWait(100);
+        check(count("blocks") == 2 && doc().value("blocks").toArray().at(0).toObject().value("html").toString().contains("data-p=\"" + page),
+              "Ctrl+V puts the link inside the line");
+
+        // colour the middle of an Arabic word, then delete through the joint as a person would
+        QTextCursor word = box->document()->find(QString::fromUtf8("كارنوف"));
+        const int from = word.selectionStart();
+        word.setPosition(from + 2);
+        word.setPosition(from + 4, QTextCursor::KeepAnchor);
+        box->setTextCursor(word);
+        view->formatText("color", "#e5534b");
+        QTest::qWait(150);
+        {
+            QTextCursor none = box->textCursor();
+            none.clearSelection();
+            box->setTextCursor(none);
+        }
+        shot("17-arabic-colour");
+        const int joiners = int(box->toPlainText().count(QChar(0x200D)));
+        check(joiners > 0, "a colour inside a word gets joiners on screen");
+        QTextCursor after = box->textCursor();
+        const int end = box->document()->find(QString::fromUtf8("وف"), from).selectionEnd();
+        after.setPosition(end);
+        box->setTextCursor(after);
+        for (int i = 0; i < 3; ++i) QTest::keyClick(view, Qt::Key_Backspace);
+        QTest::qWait(150);
+        check(sn::rich::plain(box->toPlainText()).contains(QString::fromUtf8("كار ")), "each Backspace removes one letter");
+    }
     view->scene()->clearFocus();
     shot("1-dark-page");
 
@@ -246,6 +359,36 @@ int main(int argc, char **argv) {
     sn::Theme::get().setMode("light");
     tabs->setCurrentIndex(3);
     shot("3-light");
+    if (!shots.isEmpty()) {
+        QTimer::singleShot(500, &w, [&] {
+            if (auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+                d->grab().save(shots + "/9-settings-light.png");
+                d->reject();
+            }
+        });
+        for (QToolButton *b : w.findChildren<QToolButton *>())
+            if (b->toolTip() == "Settings") { b->click(); break; }
+    }
+    if (!shots.isEmpty()) {
+        // the menus, as they open
+        auto menuShot = [&](const QString &button, const QString &name) {
+            for (QToolButton *b : w.findChildren<QToolButton *>()) {
+                if (b->toolTip() != button) continue;
+                QTimer::singleShot(500, &w, [&, name] {
+                    if (QWidget *p = QApplication::activePopupWidget()) { p->grab().save(shots + "/" + name + ".png"); p->close(); }
+                });
+                b->click();
+                QTest::qWait(100);
+                return;
+            }
+        };
+        menuShot("Rule lines", "10-rules");
+        menuShot("Page colour", "11-page-colour");
+        menuShot("Theme", "12-themes");
+        tabs->setCurrentIndex(0);
+        menuShot("Font colour", "13-font-colour");
+        menuShot("Pen 2", "14-pen");
+    }
     sn::Theme::get().setMode("dark");
     tabs->setCurrentIndex(0);
 

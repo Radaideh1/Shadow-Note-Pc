@@ -1,5 +1,8 @@
 #include "panes.h"
+#include "pickers.h"
 #include "theme.h"
+#include <QApplication>
+#include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDropEvent>
@@ -9,7 +12,7 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QShortcut>
-#include <QSplitter>
+#include <QMouseEvent>
 #include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
@@ -44,42 +47,75 @@ void Tree::dropEvent(QDropEvent *e) {
     QTimer::singleShot(0, this, [this, id, target, where] { emit dropped(id, target, where); });
 }
 
+/// The right edge of a column: drag it to make that column wider or narrower. The page takes up the
+/// difference, the other columns stay as they are.
+class Grip : public QWidget {
+public:
+    Grip(QWidget *column, const QString &key, int least) : QWidget(column->parentWidget()), m_column(column), m_key(key), m_least(least) {
+        setObjectName("grip");
+        setAttribute(Qt::WA_StyledBackground);
+        setAttribute(Qt::WA_Hover);
+        setFixedWidth(7);
+        setCursor(Qt::SplitHCursor);
+    }
+
+protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        m_from = e->globalPosition().x();
+        m_width = m_column->width();
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!(e->buttons() & Qt::LeftButton)) return;
+        const int w = std::clamp(m_width + int(e->globalPosition().x() - m_from), m_least, 460);
+        m_column->setFixedWidth(w);
+        Theme::get().prefs().setValue(m_key, w);
+    }
+
+private:
+    QWidget *m_column;
+    QString m_key;
+    int m_least, m_width = 0;
+    double m_from = 0;
+};
+
 Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
-    auto *l = new QHBoxLayout(this);
-    l->setContentsMargins(0, 0, 0, 0);
-    m_split = new QSplitter(Qt::Horizontal, this);
-    m_split->setHandleWidth(1);
-    m_split->setChildrenCollapsible(false);
-    l->addWidget(m_split);
+    m_row = new QHBoxLayout(this);
+    m_row->setContentsMargins(0, 0, 0, 0);
+    m_row->setSpacing(0);
+    setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
 
-    m_bags = column("bags", "BAGS", &m_bagsHead, &m_bagsBox);
-    m_books = column("books", "BOOKS", &m_booksHead, &m_booksBox);
-    m_sections = column("sections", "SECTIONS", &m_sectionsHead, &m_sectionsBox);
+    m_bags = column("bags", "Bags", &m_bagsHead, &m_bagsBox);
+    m_books = column("books", "Books", &m_booksHead, &m_booksBox);
+    m_sections = column("sections", "Sections", &m_sectionsHead, &m_sectionsBox);
 
-    auto adder = [this](QWidget *box, const QString &text, std::function<void()> fn) {
-        auto *b = new QToolButton(box);
+    // the buttons that add things sit under each column's name, where the eye starts
+    auto adders = [this](QWidget *box) {
+        auto *row = new QHBoxLayout;
+        row->setContentsMargins(8, 0, 8, 6);
+        row->setSpacing(6);
+        static_cast<QVBoxLayout *>(box->layout())->insertLayout(1, row);
+        return row;
+    };
+    auto adder = [this](QHBoxLayout *row, const QString &text, const QString &tip, std::function<void()> fn, int stretch = 1) {
+        auto *b = new QToolButton;
+        b->setObjectName("adder");
         b->setText(text);
+        b->setToolTip(tip);
         b->setCursor(Qt::PointingHandCursor);
         b->setFocusPolicy(Qt::NoFocus);
+        b->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         connect(b, &QToolButton::clicked, this, fn);
+        row->addWidget(b, stretch);
         return b;
     };
-    static_cast<QVBoxLayout *>(m_bagsBox->layout())->addWidget(adder(m_bagsBox, "+ Bag", [this] { newItem("bag", {}); }));
-    auto *row = new QHBoxLayout;
-    row->setContentsMargins(4, 0, 4, 4);
-    row->addWidget(adder(m_booksBox, "+ Book", [this] { newItem("book", m_bag); }));
-    row->addWidget(adder(m_booksBox, "+ Group", [this] { newItem("group", m_bag); }));
-    row->addStretch();
-    static_cast<QVBoxLayout *>(m_booksBox->layout())->addLayout(row);
-    auto *row2 = new QHBoxLayout;
-    row2->setContentsMargins(4, 0, 4, 4);
-    row2->addWidget(adder(m_sectionsBox, "+ Section", [this] { newItem("section", m_book); }));
-    row2->addWidget(adder(m_sectionsBox, "+ Page", [this] { newItem("page", currentSection()); }));
-    row2->addWidget(adder(m_sectionsBox, "+ PDF", [this] { emit addPdf(currentSection()); }));
-    row2->addStretch();
-    static_cast<QVBoxLayout *>(m_sectionsBox->layout())->addLayout(row2);
-
-    m_split->setSizes({150, 190, 250});
+    adder(adders(m_bagsBox), "+  Add bag", "New bag", [this] { newItem("bag", {}); });
+    auto *books = adders(m_booksBox);
+    adder(books, "+  Book", "New book, with its first section and page", [this] { newItem("book", m_bag); });
+    adder(books, "+  Group", "New group of books", [this] { newItem("group", m_bag); });
+    auto *secs = adders(m_sectionsBox);
+    adder(secs, "+  Page", "New page (Ctrl+N)", [this] { newItem("page", currentSection()); }, 3)->setProperty("main", true);
+    adder(secs, "+  Section", "New section (Ctrl+Shift+N)", [this] { newItem("section", m_book); }, 3);
+    adder(secs, "PDF", "A new page from a PDF", [this] { emit addPdf(currentSection()); }, 1);
 
     connect(m_bags, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *i) {
         m_bag = m_bags->idOf(i);
@@ -143,29 +179,25 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
 }
 
 Tree *Panes::column(const QString &name, const QString &title, QLabel **head, QWidget **box) {
+    const int least = name == "sections" ? 220 : 140;
+    const QString key = "panes/width/" + name;
     auto *w = new QWidget(this);
     w->setObjectName(name);
     w->setAttribute(Qt::WA_StyledBackground);
-    w->setMinimumWidth(name == "sections" ? 230 : 130);
+    w->setFixedWidth(std::clamp(Theme::get().prefs().value(key, name == "sections" ? 260 : name == "books" ? 200 : 170).toInt(), least, 460));
     auto *l = new QVBoxLayout(w);
-    l->setContentsMargins(0, 0, 1, 0);
+    l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(2);
-    if (name == "bags") {
-        auto *cover = new QLabel(w);
-        cover->setAlignment(Qt::AlignCenter);
-        QPixmap px = QPixmap(":/icons/Cover.png").scaled(150, 150, Qt::KeepAspectRatio, Qt::SmoothTransformation);
-        px.setDevicePixelRatio(1.6);
-        cover->setPixmap(px);
-        cover->setContentsMargins(0, 8, 0, 0);
-        l->addWidget(cover);
-    }
     *head = new QLabel(title, w);
     (*head)->setObjectName("paneHead");
     l->addWidget(*head);
     auto *t = new Tree(w);
     t->setStyleSheet("QTreeWidget{background:transparent;}");
     l->addWidget(t, 1);
-    m_split->addWidget(w);
+    m_row->addWidget(w);
+    auto *grip = new Grip(w, key, least);
+    m_row->addWidget(grip);
+    w->setProperty("grip", QVariant::fromValue<QWidget *>(grip));
     *box = w;
     return t;
 }
@@ -242,6 +274,7 @@ void Panes::fill() {
         for (const QJsonObject &s : m_lib->children(m_book, {"section"})) {
             const QString sid = s.value("id").toString();
             auto *si = row(m_sections, nullptr, s, "IconSection");
+            if (s.value("collapsed").toBool()) si->setText(0, si->text(0) + "   ▸");
             QFont f = si->font(0);
             f.setBold(true);
             si->setFont(0, f);
@@ -253,8 +286,8 @@ void Panes::fill() {
             si->setExpanded(!s.value("collapsed").toBool());
             if (sid == m_current) m_sections->setCurrentItem(si);
         }
-    m_booksHead->setText(m_bag.isEmpty() ? "BOOKS" : m_lib->item(m_bag).value("title").toString().toUpper());
-    m_sectionsHead->setText(m_book.isEmpty() ? "SECTIONS" : m_lib->item(m_book).value("title").toString().toUpper());
+    m_booksHead->setText(m_bag.isEmpty() ? "Books" : m_lib->item(m_bag).value("title").toString());
+    m_sectionsHead->setText(m_book.isEmpty() ? "Sections" : m_lib->item(m_book).value("title").toString());
     m_filling = false;
 }
 
@@ -275,13 +308,23 @@ void Panes::reveal(const QString &id) {
 
 void Panes::setMode(int mode) {
     m_mode = mode % 3;
-    m_bagsBox->setVisible(m_mode == 0);
-    m_booksBox->setVisible(m_mode == 0);
+    for (QWidget *box : {m_bagsBox, m_booksBox}) {
+        box->setVisible(m_mode == 0);
+        box->property("grip").value<QWidget *>()->setVisible(m_mode == 0);
+    }
     setVisible(m_mode != 2);
-    setMaximumWidth(m_mode == 1 ? 280 : QWIDGETSIZE_MAX);
+    m_row->activate();
+    updateGeometry();
+}
+
+void Panes::addSectionAndPage(const QString &bookId) {
+    const QString section = m_lib->addItem("section", bookId, "Section 1");
+    if (!section.isEmpty()) newItem("page", section);
 }
 
 void Panes::newItem(const QString &type, const QString &parentId) {
+    // a page asked for in an empty book brings its section with it
+    if (type == "page" && parentId.isEmpty() && !m_book.isEmpty()) { addSectionAndPage(m_book); return; }
     const QString parentType = m_lib->item(parentId).value("type").toString();
     if (!Library::canParent(parentType, type) || (type != "bag" && parentId.isEmpty())) {
         const QString need = type == "page" ? "a section" : type == "section" ? "a book" : "a bag";
@@ -297,7 +340,11 @@ void Panes::newItem(const QString &type, const QString &parentId) {
     const QString id = m_lib->addItem(type, parentId, title);
     if (id.isEmpty()) return;
     if (type == "bag") { m_bag = id; m_book.clear(); }
-    if (type == "book") m_book = id;
+    if (type == "book") {
+        // a new book is ready to write in
+        m_book = id;
+        addSectionAndPage(id);
+    }
     if (type == "page") {
         m_lib->saveLocal(Kind::Doc, {{"id", id}, {"paper", Theme::get().newPagePaper()}, {"strokes", QJsonArray()},
                                      {"blocks", QJsonArray()}, {"images", QJsonArray()}, {"pdfs", QJsonArray()}});
@@ -326,17 +373,20 @@ void Panes::menu(const QString &id, const QPoint &at) {
         add("page", "New page");
         m.addAction("New PDF page…", this, [this, id] { emit addPdf(id); });
     }
-    if (type == "page") m.addAction("Open on the right", this, [this, id] { emit openAside(id); });
+    if (type == "page") {
+        m.addAction("Open on the right", this, [this, id] { emit openAside(id); });
+        m.addAction("Copy link", this, [this, id] {
+            QApplication::clipboard()->setText("nlink:" + id);
+            emit toast("Page link copied — paste it anywhere with Ctrl+V");
+        });
+    }
     m.addSeparator();
     m.addAction("Rename\tF2", this, [this, id] { rename(id); });
     QMenu *colors = m.addMenu("Colour");
-    const QList<QPair<QString, QString>> list{{"No colour", ""}, {"Red", "#e5534b"}, {"Orange", "#f08c3a"}, {"Yellow", "#e8c547"},
-                                              {"Green", "#3fbf7f"}, {"Teal", "#2fb5b5"}, {"Blue", "#4f8ff7"},
-                                              {"Purple", "#986ee2"}, {"Pink", "#e46fb4"}};
-    for (const auto &c : list)
-        colors->addAction(Theme::dot(QColor(c.second)), c.first, this, [this, id, hex = c.second] {
-            m_lib->setField(id, "color", hex.isEmpty() ? QJsonValue() : QJsonValue(hex));
-        });
+    pick::swatches(*colors, pick::named({"#e5534b|Red", "#f08c3a|Orange", "#e8c547|Yellow", "#3fbf7f|Green", "#2fb5b5|Teal",
+                                         "#4f8ff7|Blue", "#986ee2|Purple", "#e46fb4|Pink"}),
+                   o.value("color").toString(), 4, [this, id, &m](const QString &hex) { m.close(); m_lib->setField(id, "color", hex); });
+    colors->addAction(Theme::dot({}), "No colour", this, [this, id] { m_lib->setField(id, "color", QJsonValue()); });
     m.addAction("Move up", this, [this, id] { m_lib->shift(id, -1); });
     m.addAction("Move down", this, [this, id] { m_lib->shift(id, 1); });
     if (type != "bag") m.addAction("Move to…", this, [this, id] { moveDialog(id); });

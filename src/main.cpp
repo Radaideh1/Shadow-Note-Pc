@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
     QFont ui(QFontDatabase::hasFamily("IBM Plex Sans Arabic") ? "IBM Plex Sans Arabic" : "Segoe UI");
     ui.setPixelSize(13);
     app.setFont(ui);
+    app.setPalette(theme.palette());
     app.setStyleSheet(theme.styleSheet());
 
     QString dir = dataArg.isEmpty() ? theme.prefs().value("data/dir").toString() : dataArg;

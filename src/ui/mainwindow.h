@@ -56,7 +56,8 @@ private:
     SyncServer *m_server;
     ToolState m_tools;
     Panes *m_panes = nullptr;
-    QSplitter *m_split = nullptr, *m_views = nullptr;
+    QWidget *m_body = nullptr;
+    QSplitter *m_views = nullptr;
     PageView *m_main = nullptr, *m_side = nullptr, *m_active = nullptr;
     QWidget *m_sideBox = nullptr, *m_topBar = nullptr, *m_ribbon = nullptr;
     QStackedWidget *m_stack = nullptr;
@@ -72,7 +73,7 @@ private:
     QSystemTrayIcon *m_tray = nullptr;
     bool m_quitting = false, m_saidTray = false;
     bool m_floating = false, m_dragging = false;
-    int m_dockedMode = 0;
+    int m_shownMode = 0; // which columns come back when they are shown again
     QPoint m_dragStart;
 };
 

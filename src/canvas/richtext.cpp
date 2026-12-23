@@ -389,8 +389,86 @@ void load(QTextDocument *doc, const QString &html, const Style &st) {
         b.fresh = true;
     }
     b.children(*root, cf, "auto", "div", 0);
+    join(doc);
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
+}
+
+// ---------------------------------------------------------------- joined letters
+
+static constexpr ushort kZwj = 0x200D;
+
+static bool arabic(QChar c) { return c.script() == QChar::Script_Arabic || c.script() == QChar::Script_Syriac; }
+/// A letter or one of the marks that sit on letters.
+static bool arabicLetter(QChar c) { return (arabic(c) && c.isLetter()) || (c.unicode() >= 0x064B && c.unicode() <= 0x065F); }
+
+/// A joiner of ours: one next to Arabic, or alone at the edge of a run. Those inside emoji stay.
+static bool ours(const QString &t, qsizetype i) {
+    if (t[i].unicode() != kZwj) return false;
+    return i == 0 || i + 1 == t.size() || arabic(t[i - 1]) || arabic(t[i + 1]) || t[i - 1].unicode() == kZwj || t[i + 1].unicode() == kZwj;
+}
+
+QString plain(const QString &text) {
+    if (!text.contains(QChar(kZwj))) return text;
+    QString out;
+    out.reserve(text.size());
+    for (qsizetype i = 0; i < text.size(); ++i)
+        if (!ours(text, i)) out += text[i];
+    return out;
+}
+
+static bool joinsForward(QChar c) {
+    // alef, dal, thal, reh, zain, waw, teh marbuta and their kin never join the letter after them
+    static const QString stops = QString::fromUtf8("\u0621\u0622\u0623\u0624\u0625\u0627\u0629\u062F\u0630\u0631\u0632\u0648\u0649");
+    return arabicLetter(c) && (!stops.contains(c) || c.unicode() == 0x0649);
+}
+
+bool join(QTextDocument *doc) {
+    struct Edit { int pos; bool insert; QTextCharFormat format; };
+    QList<Edit> edits;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        // the block's real characters, with where each is and how it looks
+        struct Ch { QChar c; int pos; int format; };
+        QList<Ch> real;
+        QList<int> joiners;
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fr = it.fragment();
+            const QString text = fr.text();
+            for (int i = 0; i < text.size(); ++i) {
+                if (text[i].unicode() == kZwj && ours(text, i)) joiners << fr.position() + i;
+                else real << Ch{text[i], fr.position() + i, fr.charFormatIndex()};
+            }
+        }
+        // where joiners belong: one at each side of a change of format inside a joined word
+        QHash<int, QList<int>> have; // index of the real character they precede -> their positions
+        for (int p : std::as_const(joiners)) {
+            const auto at = std::lower_bound(real.begin(), real.end(), p, [](const Ch &c, int pos) { return c.pos < pos; });
+            have[int(at - real.begin())] << p;
+        }
+        for (int i = 0; i <= real.size(); ++i) {
+            const bool want = i > 0 && i < real.size() && real[i - 1].format != real[i].format
+                              && joinsForward(real[i - 1].c) && arabicLetter(real[i].c) && real[i].c.unicode() != 0x0621;
+            const QList<int> there = have.value(i);
+            if (want && there.size() == 2) continue;
+            for (int p : there) edits << Edit{p, false, {}};
+            if (!want) continue;
+            const int at = real[i - 1].pos + 1;
+            const QTextCharFormat before = doc->allFormats().value(real[i - 1].format).toCharFormat();
+            const QTextCharFormat after = doc->allFormats().value(real[i].format).toCharFormat();
+            edits << Edit{at, true, after} << Edit{at, true, before}; // same spot: the second lands in front
+        }
+    }
+    if (edits.isEmpty()) return false;
+    std::stable_sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.pos > b.pos; });
+    QTextCursor c(doc);
+    c.joinPreviousEditBlock();
+    for (const Edit &e : std::as_const(edits)) {
+        c.setPosition(e.pos);
+        if (e.insert) c.insertText(QString(QChar(kZwj)), e.format);
+        else { c.setPosition(e.pos + 1, QTextCursor::KeepAnchor); c.removeSelectedText(); }
+    }
+    c.endEditBlock();
+    return true;
 }
 
 // ---------------------------------------------------------------- document -> HTML
@@ -411,7 +489,8 @@ static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseS
         const QTextFragment fr = it.fragment();
         if (!fr.isValid()) continue;
         const QTextCharFormat cf = fr.charFormat();
-        QString text = fr.text();
+        QString text = plain(fr.text());
+        if (text.isEmpty()) continue;
         if (cf.hasProperty(TodoProp)) {
             for (QChar ch : text)
                 out += QString("<span class=\"todo\" contenteditable=\"false\" data-on=\"%1\"></span>").arg(ch == QChar(0x2611) ? 1 : 0);

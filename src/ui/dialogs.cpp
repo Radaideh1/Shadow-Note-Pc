@@ -1,4 +1,5 @@
 #include "dialogs.h"
+#include "pickers.h"
 #include "theme.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -10,6 +11,8 @@
 #include <QDir>
 #include <QFileDialog>
 #include <QFormLayout>
+#include <QGridLayout>
+#include <QToolButton>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -36,7 +39,6 @@ void saveToolState(const ToolState &t) {
     p.setValue("tools/shape", t.shape);
     p.setValue("tools/eraser", t.eraser);
     p.setValue("tools/scribble", t.scribbleErase);
-    p.setValue("tools/finger", t.fingerDraws);
     p.setValue("tools/penDraws", t.penAlwaysDraws);
     p.setValue("tools/palm", t.palmRejection);
     p.setValue("tools/hand", t.hand);
@@ -49,7 +51,6 @@ void loadToolState(ToolState &t) {
     t.shape = p.value("tools/shape", t.shape).toString();
     t.eraser = p.value("tools/eraser", t.eraser).toString();
     t.scribbleErase = p.value("tools/scribble", t.scribbleErase).toBool();
-    t.fingerDraws = p.value("tools/finger", t.fingerDraws).toBool();
     t.penAlwaysDraws = p.value("tools/penDraws", t.penAlwaysDraws).toBool();
     t.palmRejection = p.value("tools/palm", t.palmRejection).toBool();
     t.hand = p.value("tools/hand", t.hand).toString();
@@ -77,7 +78,7 @@ static const char *kRunKey = "HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\C
 
 SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tools, QWidget *parent) : QDialog(parent) {
     setWindowTitle("Settings");
-    resize(620, 560);
+    resize(660, 560);
     auto *top = new QVBoxLayout(this);
     auto *tabs = new QTabWidget(this);
     top->addWidget(tabs);
@@ -88,27 +89,32 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
     auto *look = new QWidget;
     auto *ll = new QVBoxLayout(look);
     ll->addWidget(new QLabel("Theme"));
-    auto *themes = new QListWidget;
-    themes->setViewMode(QListView::IconMode);
-    themes->setMovement(QListView::Static);
-    themes->setIconSize(QSize(100, 64));
-    themes->setSpacing(6);
+    auto *grid = new QGridLayout;
+    grid->setSpacing(6);
+    QList<QToolButton *> cards;
+    int at = 0;
     for (const Palette &p : palettes()) {
-        QPixmap px(100, 64);
-        px.fill(th.c(p.paper));
-        QPainter g(&px);
-        g.fillRect(0, 0, 100, 12, th.c(p.rib));
-        g.fillRect(0, 12, 28, 52, th.c(p.pane));
-        g.fillRect(36, 24, 48, 4, th.c(p.ink));
-        g.fillRect(36, 36, 38, 4, th.c(p.mute));
-        g.fillRect(36, 48, 24, 6, th.accent());
-        g.end();
-        auto *it = new QListWidgetItem(QIcon(px), p.name, themes);
-        it->setData(Qt::UserRole, QString(p.id));
-        if (th.mode() == p.id) themes->setCurrentItem(it);
+        auto *b = new QToolButton;
+        b->setObjectName("tile");
+        b->setText(QString(p.name).replace("&", "&&"));
+        b->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        b->setIconSize(QSize(132, 92));
+        b->setIcon(QIcon(pick::themeCard(p.id, th.mode() == p.id)));
+        b->setProperty("theme", QString(p.id));
+        b->setCursor(Qt::PointingHandCursor);
+        grid->addWidget(b, at / 4, at % 4);
+        ++at;
+        cards << b;
+        connect(b, &QToolButton::clicked, this, [id = QString(p.id)] { Theme::get().setMode(id); });
     }
-    connect(themes, &QListWidget::itemClicked, this, [](QListWidgetItem *it) { Theme::get().setMode(it->data(Qt::UserRole).toString()); });
-    ll->addWidget(themes, 1);
+    connect(&th, &Theme::changed, this, [cards] {
+        for (QToolButton *b : cards) {
+            const QString id = b->property("theme").toString();
+            b->setIcon(QIcon(pick::themeCard(id.toLatin1().constData(), Theme::get().mode() == id)));
+        }
+    });
+    ll->addLayout(grid);
+    ll->addStretch();
     ll->addWidget(new QLabel("Accent colour"));
     auto *acc = new QHBoxLayout;
     for (const auto &a : Theme::accents()) {
@@ -261,7 +267,6 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
         il->addRow(c);
     };
     check("The pen always draws, even while typing", &ToolState::penAlwaysDraws);
-    check("Finger draws (off: fingers scroll and zoom)", &ToolState::fingerDraws);
     check("Palm rejection", &ToolState::palmRejection);
     check("Scribble to erase", &ToolState::scribbleErase);
     auto combo = [&](const QString &label, const QList<QPair<QString, QString>> &items, const QString &now,

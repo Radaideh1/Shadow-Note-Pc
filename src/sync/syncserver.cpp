@@ -3,6 +3,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QNetworkInterface>
+#include <QMetaObject>
 #include <QPointer>
 #include <QTcpSocket>
 
@@ -12,6 +13,7 @@ static constexpr qint64 kMaxMessage = 300ll * 1024 * 1024;
 
 SyncServer::SyncServer(Library *lib, QObject *parent)
     : QObject(parent), m_lib(lib), m_ws(QStringLiteral("Shadow Note"), QWebSocketServer::NonSecureMode) {
+    m_worker.setMaxThreadCount(1);
     connect(&m_tcp, &QTcpServer::newConnection, this, &SyncServer::onTcp);
     connect(&m_ws, &QWebSocketServer::newConnection, this, &SyncServer::onSocket);
 
@@ -44,7 +46,10 @@ SyncServer::SyncServer(Library *lib, QObject *parent)
     });
 }
 
-SyncServer::~SyncServer() { stop(); }
+SyncServer::~SyncServer() {
+    m_worker.waitForDone();
+    stop();
+}
 
 bool SyncServer::start(quint16 port) {
     stop();
@@ -174,9 +179,28 @@ void SyncServer::sendSince(QWebSocket *ws, qint64 since) {
 }
 
 void SyncServer::onMessage(QWebSocket *ws, const QString &text) {
+    QPointer<QWebSocket> from(ws);
+    m_worker.start([this, from, text] {
+        QJsonObject m = QJsonDocument::fromJson(text.toUtf8()).object();
+        QHash<QString, QByteArray> blobs;
+        if (m.value("t").toString() == "push") {
+            QJsonArray files = m.value("files").toArray();
+            for (int i = 0; i < files.size(); ++i) {
+                QJsonObject f = files[i].toObject();
+                if (!f.value("data").isString()) continue;
+                blobs.insert(f.value("id").toString(), QByteArray::fromBase64(f.value("data").toString().toLatin1()));
+                f.remove("data");
+                files[i] = f;
+            }
+            m.insert("files", files);
+        }
+        QMetaObject::invokeMethod(this, [this, from, m, blobs] { if (from) handle(from, m, blobs); }, Qt::QueuedConnection);
+    });
+}
+
+void SyncServer::handle(QWebSocket *ws, const QJsonObject &m, const QHash<QString, QByteArray> &blobs) {
     auto peer = m_peers.find(ws);
     if (peer == m_peers.end()) return;
-    const QJsonObject m = QJsonDocument::fromJson(text.toUtf8()).object();
     const QString t = m.value("t").toString();
 
     if (!peer->authed) {
@@ -208,9 +232,9 @@ void SyncServer::onMessage(QWebSocket *ws, const QString &text) {
         for (const QJsonValue &v : m.value("files").toArray()) {
             const QJsonObject f = v.toObject();
             const QString id = f.value("id").toString();
-            if (!isSafeId(id) || !f.value("data").isString()) continue;
+            if (!isSafeId(id) || !blobs.contains(id)) continue;
             if (m_lib->addFile(id, f.value("name").toString("file"), f.value("type").toString("application/octet-stream"),
-                               QByteArray::fromBase64(f.value("data").toString().toLatin1()), false))
+                               blobs.value(id), false))
                 files << m_lib->fileMeta(id);
             if (m_lib->hasFile(id)) doneFiles << id; // acknowledged only once it is really stored
         }
@@ -244,12 +268,18 @@ void SyncServer::onMessage(QWebSocket *ws, const QString &text) {
     } else if (t == "getfile") {
         const QString id = m.value("id").toString();
         if (!isSafeId(id) || !m_lib->hasFile(id)) return;
-        QFile f(m_lib->filePath(id));
-        if (!f.open(QIODevice::ReadOnly)) return;
+        QPointer<QWebSocket> to(ws);
         QJsonObject out = m_lib->fileMeta(id);
         out.insert("t", "file");
-        out.insert("data", QString::fromLatin1(f.readAll().toBase64()));
-        send(ws, out);
+        m_worker.start([this, to, out, path = m_lib->filePath(id)]() mutable {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return;
+            out.insert("data", QString::fromLatin1(f.readAll().toBase64()));
+            const QString text = QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact));
+            QMetaObject::invokeMethod(this, [to, text] {
+                if (to && to->state() == QAbstractSocket::ConnectedState) to->sendTextMessage(text);
+            }, Qt::QueuedConnection);
+        });
     }
 }
 

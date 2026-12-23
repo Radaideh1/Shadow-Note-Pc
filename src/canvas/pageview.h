@@ -11,6 +11,7 @@
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
+#include <optional>
 
 class QToolButton;
 class QTouchEvent;
@@ -45,6 +46,7 @@ public:
     PageView *view = nullptr;
 
 protected:
+    void paint(QPainter *g, const QStyleOptionGraphicsItem *option, QWidget *widget) override;
     void keyPressEvent(QKeyEvent *e) override;
     void focusInEvent(QFocusEvent *e) override;
     void focusOutEvent(QFocusEvent *e) override;
@@ -132,6 +134,7 @@ protected:
     void wheelEvent(QWheelEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
     void keyReleaseEvent(QKeyEvent *e) override;
+    void leaveEvent(QEvent *e) override;
     void contextMenuEvent(QContextMenuEvent *e) override;
     void dragEnterEvent(QDragEnterEvent *e) override;
     void dragMoveEvent(QDragMoveEvent *e) override;
@@ -145,7 +148,7 @@ private:
     enum class Src { Mouse, Pen, PenEraser, Finger };
     enum class Act {
         None, Draw, Erase, Lasso, Shape, Pan, Marquee, MoveSel, MoveImage, SizeImage, TurnImage,
-        MoveBlock, SizeBlock, MoveRuler, TurnRuler, Wheel, TextPass
+        MoveBlock, SizeBlock, PressBlock, MoveRuler, TurnRuler, Wheel, TextPass
     };
 
     // building the scene
@@ -264,6 +267,16 @@ private:
     QToolButton *m_pill = nullptr, *m_lockBtn = nullptr;
     QString m_ctrlSide;
     bool m_dirChord = false;
+
+    // where typing will start: a click on empty paper only puts the caret there
+    std::optional<QPointF> m_caret;
+    QRectF m_hover; // the object the pointer is over, outlined to say it can be taken
+    QPointF newSpot() const { return m_caret ? *m_caret : viewSpot(); }
+    bool startTyping(QKeyEvent *e);
+    void nudge(QPointF by);
+    void rejoinLater(const QString &blockId);
+    void insertLink(TextBox *t, const QString &page, const QString &block, const QString &label);
+    QString linkUnder(TextBox *t, QPointF local, QString *block) const;
 
     void buildBars();
     void buildCard();

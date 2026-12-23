@@ -15,6 +15,8 @@
 #include <QScrollBar>
 #include <QTabletEvent>
 #include <QTextDocumentFragment>
+#include <QTextLayout>
+#include <QTextBlock>
 #include <QTextList>
 #include <QTouchEvent>
 #include <QUrl>
@@ -141,12 +143,21 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
         const QPointF s = toScene(e->position());
         Qt::CursorShape shape = m_tools->tool == Tool::Type && !m_readOnly ? Qt::IBeamCursor : Qt::CrossCursor;
         if (m_readOnly) shape = Qt::OpenHandCursor;
-        for (TextBox *t : std::as_const(m_boxes)) {
-            const QRectF r = t->sceneBoundingRect();
-            if (m_tools->tool != Tool::Type) break;
-            if (QRectF(r.left() - 6, r.top() - 16, r.width() + 12, 16).contains(s)) shape = Qt::SizeAllCursor;
-            else if (QRectF(r.right(), r.top(), 12, r.height()).contains(s)) shape = Qt::SizeHorCursor;
+        QRectF hover;
+        if (m_tools->tool == Tool::Type && !m_readOnly && m_act == Act::None) {
+            for (const QJsonObject &o : std::as_const(m_data.images))
+                if (imageRect(o).contains(s) && !o.value("lock").toInt()) { hover = imageRect(o); shape = Qt::SizeAllCursor; }
+            const double ring = 10 / zoom();
+            for (TextBox *t : std::as_const(m_boxes)) {
+                const QRectF r = t->sceneBoundingRect();
+                if (!r.adjusted(-ring, -ring - 8, ring + 6, ring).contains(s)) continue;
+                hover = r;
+                if (s.x() > r.right() - 2 / zoom()) shape = Qt::SizeHorCursor;
+                else if (r.contains(s) && t->hasFocus()) shape = Qt::IBeamCursor;
+                else shape = Qt::SizeAllCursor;
+            }
         }
+        if (hover != m_hover) { m_hover = hover; viewport()->update(); }
         if (m_act == Act::None) viewport()->setCursor(shape);
         return;
     }
@@ -170,6 +181,34 @@ void PageView::mouseReleaseEvent(QMouseEvent *e) {
     release(e->position());
 }
 
+void PageView::leaveEvent(QEvent *e) {
+    if (!m_hover.isNull()) { m_hover = {}; viewport()->update(); }
+    QGraphicsView::leaveEvent(e);
+}
+
+QString PageView::linkUnder(TextBox *t, QPointF local, QString *block) const {
+    for (QTextBlock b = t->document()->begin(); b.isValid(); b = b.next()) {
+        const QTextLayout *layout = b.layout();
+        const QPointF p = local - layout->position();
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fr = it.fragment();
+            const QTextCharFormat cf = fr.charFormat();
+            if (!cf.hasProperty(rich::LinkPProp)) continue;
+            const int from = fr.position() - b.position(), to = from + fr.length();
+            for (int i = 0; i < layout->lineCount(); ++i) {
+                const QTextLine line = layout->lineAt(i);
+                const int a = std::max(from, line.textStart()), z = std::min(to, line.textStart() + line.textLength());
+                if (a >= z) continue;
+                const double x1 = line.cursorToX(a), x2 = line.cursorToX(z);
+                if (!QRectF(std::min(x1, x2), line.y(), std::abs(x2 - x1), line.height()).contains(p)) continue;
+                *block = cf.stringProperty(rich::LinkBProp);
+                return cf.stringProperty(rich::LinkPProp);
+            }
+        }
+    }
+    return {};
+}
+
 void PageView::mouseDoubleClickEvent(QMouseEvent *e) {
     if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) QGraphicsView::mouseDoubleClickEvent(e);
     else mousePressEvent(e);
@@ -185,6 +224,8 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
     m_start = m_last = s;
     m_startVp = m_lastVp = vp;
     m_act = Act::None;
+    m_hover = {};
+    if (m_caret) { m_caret.reset(); viewport()->update(); }
 
     if (m_wheelOpen) { // a tap on the open wheel picks, a tap outside closes
         const int i = wheelAt(vp);
@@ -222,7 +263,7 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
     if (src == Src::Finger && tool == Tool::Type) { m_act = Act::Pan; return; }
 
     if (tool == Tool::Type) {
-        const double h = 12 / z;
+        const double h = 16 / z;
         // picture handles first
         const int sel = imageIndex(m_selImage);
         if (sel >= 0 && !m_data.images[sel].value("lock").toInt()) {
@@ -244,37 +285,35 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
                 return;
             }
         }
-        // a text box's grip (move) and right edge (width)
+        // a text box: inside it, or in the band around it, which moves it (its right side sets the width)
+        const double ring = 10 / z;
         for (TextBox *t : std::as_const(m_boxes)) {
             const QRectF r = t->sceneBoundingRect();
-            const bool grip = QRectF(r.left() - 6, r.top() - 16, r.width() + 12, 16).contains(s);
-            const bool edge = QRectF(r.right(), r.top(), 12, r.height()).contains(s);
-            if (!grip && !edge) continue;
-            pushUndo();
-            m_scene.clearFocus();
-            m_selImage.clear();
-            m_selBlock = t->id();
-            m_act = grip ? Act::MoveBlock : Act::SizeBlock;
-            updateBars();
-            viewport()->update();
-            return;
-        }
-        // inside a text box
-        for (TextBox *t : std::as_const(m_boxes)) {
-            if (!t->sceneBoundingRect().contains(s)) continue;
+            const bool inside = r.contains(s);
+            if (!inside && !r.adjusted(-ring, -ring - 8, ring + 6, ring).contains(s)) continue;
+            const bool edge = s.x() > r.right() - 2 / z && s.y() >= r.top() && s.y() <= r.bottom();
+            if (!inside || edge) {
+                pushUndo();
+                m_scene.clearFocus();
+                clearSelection();
+                m_selBlock = t->id();
+                m_act = edge ? Act::SizeBlock : Act::MoveBlock;
+                updateBars();
+                viewport()->update();
+                return;
+            }
             clearSelection();
-            QTextDocument *doc = t->document();
             const QPointF local = t->mapFromScene(s);
+            QString line;
+            const QString page = linkUnder(t, local, &line);
+            if (!page.isEmpty()) { emit linkActivated(page, line); return; }
+            QTextDocument *doc = t->document();
             const int pos = doc->documentLayout()->hitTest(local, Qt::ExactHit);
             if (pos >= 0) {
                 QTextCursor c(doc);
                 c.setPosition(pos);
                 c.movePosition(QTextCursor::Right);
                 const QTextCharFormat cf = c.charFormat();
-                if (cf.hasProperty(rich::LinkPProp)) {
-                    emit linkActivated(cf.stringProperty(rich::LinkPProp), cf.stringProperty(rich::LinkBProp));
-                    return;
-                }
                 if (cf.hasProperty(rich::TodoProp)) {
                     t->setFocus();
                     c.setPosition(pos);
@@ -291,7 +330,10 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
                     return;
                 }
             }
-            m_act = Act::TextPass;
+            if (t->hasFocus()) { m_act = Act::TextPass; return; }
+            // not being typed in: dragging takes the whole box, a plain click starts typing
+            m_selBlock = t->id();
+            m_act = Act::PressBlock;
             return;
         }
         if (m_title && m_title->sceneBoundingRect().contains(s)) { m_act = Act::TextPass; return; }
@@ -378,6 +420,12 @@ void PageView::move(QPointF vp, double pressure) {
         return;
     }
     if (m_act == Act::None) return;
+    if (m_act == Act::PressBlock) {
+        if (QLineF(m_startVp, vp).length() < QApplication::startDragDistance()) return;
+        pushUndo();
+        m_scene.clearFocus();
+        m_act = Act::MoveBlock;
+    }
     const QPointF s = toScene(vp);
     const double z = zoom();
     const QPointF d = s - m_last;
@@ -544,14 +592,24 @@ void PageView::release(QPointF vp) {
     case Act::Lasso:
         finishLasso();
         break;
+    case Act::PressBlock:
+        if (TextBox *t = m_boxes.value(m_selBlock)) {
+            m_selBlock.clear();
+            t->setFocus(Qt::MouseFocusReason);
+            const int pos = t->document()->documentLayout()->hitTest(t->mapFromScene(s), Qt::FuzzyHit);
+            QTextCursor c = t->textCursor();
+            if (pos >= 0) c.setPosition(pos);
+            t->setTextCursor(c);
+        }
+        break;
     case Act::Marquee:
         if (m_marquee.width() < 4 / zoom() && m_marquee.height() < 4 / zoom()) {
-            // a plain click on empty paper starts a text box there, sitting on the lines
+            // a plain click on empty paper puts the caret there; the box comes with the first letter
             const rich::Style st = textStyle();
             double y = s.y() - st.lineHeight / 2;
             if (ruleKind(m_paper.value("rule").toString()) == "lines") y = std::round(y / st.lineHeight) * st.lineHeight;
             if (!m_pdfPage || std::any_of(m_pdfRects.begin(), m_pdfRects.end(), [&](const PdfRect &r) { return r.rect.contains(s); }))
-                insertHtml({}, QPointF(std::max(0.0, s.x() - 2), std::max(0.0, y)), 460);
+                m_caret = QPointF(std::max(0.0, s.x() - 2), std::max(0.0, y));
         } else {
             selectInside(QPolygonF(m_marquee), true);
         }
@@ -755,6 +813,31 @@ void PageView::duplicateSelection() {
     if (!text.isEmpty()) QApplication::clipboard()->setText(text);
 }
 
+void PageView::nudge(QPointF by) {
+    if (m_readOnly) return;
+    pushUndo();
+    for (int i : std::as_const(m_selStrokes)) m_data.strokes[i].translate(by.x(), by.y());
+    auto shift = [by](QJsonObject &o) {
+        o.insert("x", o.value("x").toDouble() + by.x());
+        o.insert("y", o.value("y").toDouble() + by.y());
+    };
+    for (QJsonObject &o : m_data.blocks) {
+        const QString id = o.value("id").toString();
+        if (id != m_selBlock && !m_selBlocks.contains(id)) continue;
+        shift(o);
+        if (TextBox *t = m_boxes.value(id)) t->setPos(o.value("x").toDouble(), o.value("y").toDouble());
+    }
+    for (QJsonObject &o : m_data.images) {
+        const QString id = o.value("id").toString();
+        if ((id == m_selImage || m_selImages.contains(id)) && !o.value("lock").toInt()) shift(o);
+    }
+    placeImages();
+    inkChanged();
+    markDirty();
+    updateBars();
+    viewport()->update();
+}
+
 void PageView::deleteSelection() {
     if (m_readOnly) return;
     QSet<QString> blocks = m_selBlocks, images = m_selImages;
@@ -846,6 +929,15 @@ void PageView::keyPressEvent(QKeyEvent *e) {
     auto *focus = m_scene.focusItem();
     if (e->key() == Qt::Key_Escape && focus && focus == m_title) { m_scene.clearFocus(); return; }
     if (focus) { QGraphicsView::keyPressEvent(e); return; }
+    if (startTyping(e)) return;
+    if (e->key() == Qt::Key_Escape && m_caret) { m_caret.reset(); viewport()->update(); return; }
+    if (e->key() >= Qt::Key_Left && e->key() <= Qt::Key_Down
+        && (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty() || !m_selImage.isEmpty() || !m_selBlock.isEmpty())) {
+        const double d = e->modifiers() & Qt::ShiftModifier ? 10 : 1;
+        nudge({e->key() == Qt::Key_Left ? -d : e->key() == Qt::Key_Right ? d : 0,
+               e->key() == Qt::Key_Up ? -d : e->key() == Qt::Key_Down ? d : 0});
+        return;
+    }
     const bool shiftZ = e->key() == Qt::Key_Z && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier);
     if (shiftZ || e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
     else if (e->matches(QKeySequence::Undo)) undo();
@@ -883,8 +975,8 @@ void PageView::contextMenuEvent(QContextMenuEvent *e) {
             QTextCursor c = textCursorNow();
             if (!c.hasSelection()) return;
             auto *md = new QMimeData;
-            md->setText(c.selection().toPlainText());
-            md->setHtml(c.selection().toHtml());
+            md->setText(rich::plain(c.selection().toPlainText()));
+            md->setHtml(rich::plain(c.selection().toHtml()));
             QApplication::clipboard()->setMimeData(md);
             if (cut) c.removeSelectedText();
         };
@@ -980,6 +1072,19 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
         g->setPen(dash);
         g->drawRect(selectionRect().adjusted(-4, -4, 4, 4));
     }
+    if (m_caret) {
+        const double lh = textStyle().lineHeight;
+        g->setPen(QPen(acc, 2 / z, Qt::SolidLine, Qt::RoundCap));
+        g->drawLine(QLineF(m_caret->x() + 2, m_caret->y() + lh * 0.14, m_caret->x() + 2, m_caret->y() + lh * 0.86));
+    }
+    if (!m_hover.isNull() && m_act == Act::None) {
+        QColor soft = acc;
+        soft.setAlpha(150);
+        QPen p(soft, 1.2, Qt::DashLine);
+        p.setCosmetic(true);
+        g->setPen(p);
+        g->drawRoundedRect(m_hover.adjusted(-5, -4, 5, 4), 5, 5);
+    }
     // text boxes: the grip above and the width handle
     for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it) {
         TextBox *t = it.value();
@@ -988,11 +1093,10 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
         const QRectF r = t->sceneBoundingRect();
         g->setPen(solid);
         g->drawRoundedRect(r.adjusted(-4, -2, 4, 2), 4, 4);
-        QColor fill = picked ? acc : Theme::get().c(Theme::get().p().selb);
         g->setPen(Qt::NoPen);
-        g->setBrush(fill);
-        g->drawRoundedRect(QRectF(r.left() - 4, r.top() - 15, r.width() + 8, 13), 4, 4);
         g->setBrush(acc);
+        // a small handle above, so the line over the box stays readable
+        g->drawRoundedRect(QRectF(r.center().x() - 24, r.top() - 10, 48, 6), 3, 3);
         g->drawRoundedRect(QRectF(r.right() + 5, r.center().y() - 11, 4, 22), 2, 2);
         g->setBrush(Qt::NoBrush);
     }
@@ -1010,7 +1114,7 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
             g->drawLine(QLineF(0, l.top(), 0, l.top() - 26 / z));
             g->setBrush(Qt::white);
             for (const QPointF &p : {l.topLeft(), l.topRight(), l.bottomRight(), l.bottomLeft(), QPointF(0, l.top() - 26 / z)})
-                g->drawEllipse(p, 6 / z, 6 / z);
+                g->drawEllipse(p, 8 / z, 8 / z);
         }
         g->restore();
     }

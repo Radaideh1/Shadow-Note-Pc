@@ -33,11 +33,11 @@ All phases 0–9 of the handoff have a first implementation. "Tested" means cove
 ## Known gaps
 
 - Printing on paper draws PDF pages as 300 dpi pictures (saving as PDF keeps them vector).
-- Pages are opened, and sync messages are encoded and decoded, on the main thread (saving is not).
+- Pages are opened on the main thread (2000 strokes take about 50 ms); saving and reading sync messages are not.
 - A page saved in the last moment before a crash or power cut can be lost (it is written just after).
 
 ## Next
 
 1. Try with a copy of the real `shadow-data` and sync with the iPad.
 2. Try pen and touch on a real device; compare strokes with the iPad.
-3. Open pages and handle sync messages off the main thread.
+3. Open very large pages off the main thread, if real data shows it is needed.

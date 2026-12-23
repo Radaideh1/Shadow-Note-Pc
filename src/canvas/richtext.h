@@ -34,6 +34,11 @@ void setBlockTag(QTextCursor cursor, const QString &tag, const Style &style);
 void setDirection(QTextCursor cursor, const QString &dir);
 /// Keep only what the format allows (for pasted HTML).
 QString cleanPaste(const QString &html);
+/// Keep Arabic words joined where their format changes, by placing invisible joiners at the change.
+/// They exist only on screen: save() and plain() leave them out. Returns true when it changed something.
+bool join(QTextDocument *doc);
+/// Text taken from a document, without the joiners.
+QString plain(const QString &text);
 /// The visible text of stored HTML (for search and titles).
 QString plainText(const QString &html);
 /// True when the box holds nothing worth keeping.

@@ -1,5 +1,6 @@
 // Building the page, its data, undo and the things you insert. Pointer input is in pageinput.cpp.
 #include "pageview.h"
+#include "ui/pickers.h"
 #include "ui/theme.h"
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -143,6 +144,17 @@ public:
 
 // ---------------------------------------------------------------- text box
 
+void TextBox::paint(QPainter *g, const QStyleOptionGraphicsItem *option, QWidget *widget) {
+    // the page draws its own frame round the box; the selection stays see-through so colours can be judged
+    QStyleOptionGraphicsItem o = *option;
+    o.state &= ~(QStyle::State_HasFocus | QStyle::State_Selected);
+    QColor fill = Theme::get().accent();
+    fill.setAlpha(80);
+    o.palette.setColor(QPalette::Highlight, fill);
+    o.palette.setColor(QPalette::HighlightedText, defaultTextColor());
+    QGraphicsTextItem::paint(g, &o, widget);
+}
+
 void TextBox::focusInEvent(QFocusEvent *e) {
     QGraphicsTextItem::focusInEvent(e);
     if (!view) return;
@@ -164,9 +176,41 @@ void TextBox::focusOutEvent(QFocusEvent *e) {
     }
 }
 
+/// The selected text, without the invisible joiners.
+static void toClipboard(QTextCursor c, bool cut) {
+    if (!c.hasSelection()) return;
+    auto *md = new QMimeData;
+    md->setText(rich::plain(c.selection().toPlainText()));
+    md->setHtml(rich::plain(c.selection().toHtml()));
+    QApplication::clipboard()->setMimeData(md);
+    if (cut) c.removeSelectedText();
+}
+
+static bool joinerAt(const QTextDocument *doc, int pos) { return pos >= 0 && doc->characterAt(pos) == QChar(0x200D); }
+
 void TextBox::keyPressEvent(QKeyEvent *e) {
     if (!view) return;
     QTextCursor c = textCursor();
+    if (e->matches(QKeySequence::Copy)) { toClipboard(c, false); return; }
+    if (e->matches(QKeySequence::Cut)) { toClipboard(c, true); return; }
+    // the joiners between colours are not characters to the person typing: step over them
+    if (!c.hasSelection() && (e->key() == Qt::Key_Backspace || e->key() == Qt::Key_Delete)) {
+        const bool back = e->key() == Qt::Key_Backspace;
+        while (joinerAt(document(), c.position() - (back ? 1 : 0))) {
+            if (back) c.deletePreviousChar();
+            else c.deleteChar();
+        }
+        setTextCursor(c);
+    }
+    if (e->key() == Qt::Key_Left || e->key() == Qt::Key_Right) {
+        for (int i = 0; i < 4; ++i) {
+            const int was = textCursor().position();
+            QGraphicsTextItem::keyPressEvent(e);
+            const int now = textCursor().position();
+            if (now == was || !joinerAt(document(), now > was ? now - 1 : now)) break;
+        }
+        return;
+    }
     if (e->matches(QKeySequence::Paste)) { view->paste(); return; }
     const bool redoKey = e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)
         || (e->key() == Qt::Key_Z && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier));
@@ -317,6 +361,8 @@ void PageView::close() {
 
 void PageView::reload() {
     m_loading = true;
+    m_caret.reset();
+    m_hover = {};
     cancelInk();
     m_saveTimer.stop();
     m_dirty = false;
@@ -485,6 +531,7 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     m_boxes.insert(id, t);
     connect(t->document(), &QTextDocument::contentsChanged, this, [this, id] {
         if (m_loading) return;
+        rejoinLater(id);
         if (!m_textUndoPending) {
             m_undo << m_textBefore;
             m_redo.clear();
@@ -501,6 +548,33 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
 
 void PageView::styleTextBox(TextBox *t) {
     t->setTextInteractionFlags(m_readOnly ? Qt::NoTextInteraction : Qt::TextEditorInteraction);
+}
+
+// Typing or recolouring moves where the joiners belong; put them right once the edit is done.
+void PageView::rejoinLater(const QString &blockId) {
+    QTimer::singleShot(0, this, [this, blockId] {
+        TextBox *t = m_boxes.value(blockId);
+        if (!t) return;
+        QTextCursor c = t->textCursor();
+        // the cursor is remembered as a count of real characters, the joiners not counted
+        auto real = [t](int pos) {
+            int n = 0;
+            for (int i = 0; i < pos; ++i) n += t->document()->characterAt(i) != QChar(0x200D);
+            return n;
+        };
+        auto place = [t](int n) {
+            int pos = 0;
+            while (n > 0 && pos < t->document()->characterCount() - 1) n -= t->document()->characterAt(pos++) != QChar(0x200D);
+            return pos;
+        };
+        const int anchor = real(c.anchor()), position = real(c.position());
+        const QTextCharFormat typing = c.charFormat();
+        if (!rich::join(t->document())) return;
+        c.setPosition(place(anchor));
+        c.setPosition(place(position), QTextCursor::KeepAnchor);
+        if (!c.hasSelection()) c.setCharFormat(typing);
+        t->setTextCursor(c);
+    });
 }
 
 // ---------------------------------------------------------------- data
@@ -776,6 +850,7 @@ void PageView::formatText(const QString &what, const QVariant &value) {
 void PageView::insertHtml(const QString &html, QPointF at, double width) {
     if (m_id.isEmpty() || m_readOnly) return;
     if (at.x() < 0) at = viewSpot();
+    m_caret.reset();
     pushUndo();
     if (width <= 0) width = std::min(520.0, std::max(200.0, viewport()->width() / zoom() - 80));
     const QJsonObject b{{"id", newId()}, {"x", std::round(at.x())}, {"y", std::round(at.y())},
@@ -792,7 +867,25 @@ void PageView::insertHtml(const QString &html, QPointF at, double width) {
     markDirty();
 }
 
-void PageView::insertTextBox() { insertHtml({}, viewSpot()); }
+void PageView::insertTextBox() { insertHtml({}, newSpot()); }
+
+/// The first key after a click on empty paper makes the text box there.
+bool PageView::startTyping(QKeyEvent *e) {
+    if (!m_caret || m_readOnly || m_tools->tool != Tool::Type) return false;
+    const bool altGr = (e->modifiers() & Qt::ControlModifier) && (e->modifiers() & Qt::AltModifier);
+    if ((e->modifiers() & Qt::ControlModifier) && !altGr) return false;
+    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
+        m_caret->ry() += textStyle().lineHeight;
+        viewport()->update();
+        return true;
+    }
+    if (e->text().isEmpty() || !e->text().at(0).isPrint()) return false;
+    const QPointF at = *m_caret;
+    m_caret.reset();
+    insertHtml({}, at, 460);
+    QGraphicsView::keyPressEvent(e); // the box has the focus now and takes the letter
+    return true;
+}
 
 void PageView::insertImage(const QImage &source, QPointF at) {
     if (m_id.isEmpty() || m_readOnly || source.isNull()) return;
@@ -885,7 +978,7 @@ void PageView::insertDateTime() {
         QTextCursor c = m_lastBox->textCursor();
         c.insertText(now);
     } else {
-        insertHtml("<div dir=\"auto\">" + now.toHtmlEscaped() + "</div>", viewSpot(), 260);
+        insertHtml("<div dir=\"auto\">" + now.toHtmlEscaped() + "</div>", newSpot(), 260);
     }
 }
 
@@ -897,7 +990,7 @@ static QString clipboardLink() {
 void PageView::copyPageLink() {
     if (m_id.isEmpty()) return;
     QApplication::clipboard()->setText("nlink:" + m_id);
-    emit toast("Page link copied — Insert › Paste link");
+    emit toast("Page link copied — paste it anywhere with Ctrl+V");
 }
 
 void PageView::copyLineLink() {
@@ -918,18 +1011,44 @@ void PageView::copyLineLink() {
     emit toast("Link to this line copied");
 }
 
+/// A link put into a line that is being typed.
+void PageView::insertLink(TextBox *t, const QString &page, const QString &block, const QString &label) {
+    QTextCursor c = t->textCursor();
+    const QTextCharFormat before = c.charFormat();
+    QTextCharFormat link = before;
+    QColor fill = textStyle().accent;
+    link.setForeground(fill);
+    fill.setAlpha(46);
+    link.setBackground(fill);
+    link.setProperty(rich::LinkPProp, page);
+    link.setProperty(rich::LinkBProp, block);
+    c.beginEditBlock();
+    if (!c.hasSelection() && !c.atBlockStart() && !c.document()->characterAt(c.position() - 1).isSpace()) c.insertText(" ", before);
+    c.insertText(label, link);
+    c.insertText(" ", before);
+    c.endEditBlock();
+    t->setTextCursor(c);
+}
+
 void PageView::pasteLink() {
+    if (m_id.isEmpty() || m_readOnly) return;
     const QString link = clipboardLink();
-    if (link.isEmpty()) { emit toast("Copy a link first (Home › Copy link)"); return; }
+    if (link.isEmpty()) { emit toast("Copy a link first (right-click a page › Copy link)"); return; }
     const QString rest = link.mid(6);
-    const QString page = rest.section('/', 0, 0), block = rest.section('/', 1, 1);
+    const QString page = rest.section('/', 0, 0);
+    QString block = rest.section('/', 1, 1);
     if (!isSafeId(page)) return;
+    if (!isSafeId(block)) block.clear();
     QString label = m_lib->item(page).value("title").toString();
     if (label.isEmpty()) label = "Untitled page";
+    if (m_lastBox && m_lastBox->view && m_lastBox->hasFocus()) {
+        insertLink(m_lastBox, page, block, label);
+        return;
+    }
     const QString html = QString("<div dir=\"auto\" data-id=\"%1\"><a class=\"nlink\" contenteditable=\"false\" data-p=\"%2\" "
                                  "data-b=\"%3\" href=\"#\">%4</a></div>")
-                             .arg(newId(), page, isSafeId(block) ? block : QString(), label.toHtmlEscaped());
-    insertHtml(html, viewSpot(), 260);
+                             .arg(newId(), page, block, label.toHtmlEscaped());
+    insertHtml(html, newSpot(), 260);
 }
 
 void PageView::paste() {
@@ -977,7 +1096,7 @@ void PageView::paste() {
         for (const QUrl &u : m->urls()) insertImageFile(u.toLocalFile());
         return;
     }
-    if (!clipboardLink().isEmpty() && !t) { pasteLink(); return; }
+    if (!clipboardLink().isEmpty()) { pasteLink(); return; }
     QString html;
     if (m->hasHtml()) html = rich::cleanPaste(m->html());
     else if (m->hasText())
@@ -995,7 +1114,7 @@ void PageView::paste() {
         }
         t->textCursor().insertFragment(QTextDocumentFragment(&tmp));
     } else {
-        insertHtml(html, viewSpot());
+        insertHtml(html, newSpot());
     }
 }
 
@@ -1055,17 +1174,18 @@ void PageView::buildBars() {
     m_selBar = makeBar(viewport());
     barButton(m_selBar, "Colour", "Colour the selected ink", [this] {
         QMenu m(this);
-        for (const char *c : {"auto", "#e5534b", "#f08c3a", "#e8c547", "#3fbf7f", "#2fb5b5", "#4f8ff7", "#986ee2", "#e46fb4", "#8e8e94"}) {
-            const QString col = c;
-            m.addAction(Theme::dot(col == "auto" ? inkColor() : QColor(col)), col == "auto" ? "Page ink" : col, this, [this, col] {
-                if (m_selStrokes.isEmpty()) return;
-                pushUndo();
-                for (int i : std::as_const(m_selStrokes)) m_data.strokes[i].setColor(col);
-                markDirty();
-                inkChanged();
-                viewport()->update();
-            });
-        }
+        pick::heading(m, "Ink colour");
+        pick::swatches(m, QList<pick::Choice>{{"auto", "Page ink", inkColor()}}
+                              + pick::named({"#e5534b|Red", "#f08c3a|Orange", "#e8c547|Yellow", "#3fbf7f|Green", "#2fb5b5|Teal",
+                                             "#4f8ff7|Blue", "#986ee2|Purple", "#e46fb4|Pink", "#8e8e94|Grey"}),
+                       {}, 5, [this](const QString &col) {
+                           if (m_selStrokes.isEmpty()) return;
+                           pushUndo();
+                           for (int i : std::as_const(m_selStrokes)) m_data.strokes[i].setColor(col);
+                           markDirty();
+                           inkChanged();
+                           viewport()->update();
+                       });
         m.exec(QCursor::pos());
     });
     barButton(m_selBar, "Copy", "Copy (Ctrl+C)", [this] { copySelection(); });

@@ -1,6 +1,7 @@
 #include "mainwindow.h"
 #include "dialogs.h"
 #include "panes.h"
+#include "pickers.h"
 #include "theme.h"
 #include <QApplication>
 #include <QCloseEvent>
@@ -53,20 +54,49 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     v->addWidget(m_topBar);
     v->addWidget(m_ribbon);
 
-    m_split = new QSplitter(Qt::Horizontal, central);
-    m_split->setHandleWidth(1);
-    m_split->setChildrenCollapsible(false);
-    m_panes = new Panes(lib, m_split);
-    m_views = new QSplitter(Qt::Horizontal, m_split);
-    m_views->setHandleWidth(5);
+    m_body = new QWidget(central);
+    auto *body = new QHBoxLayout(m_body);
+    body->setContentsMargins(0, 0, 0, 0);
+    body->setSpacing(0);
+    auto *rail = new QWidget(m_body);
+    rail->setObjectName("rail");
+    rail->setAttribute(Qt::WA_StyledBackground);
+    rail->setFixedWidth(44);
+    auto *rl = new QVBoxLayout(rail);
+    rl->setContentsMargins(5, 8, 5, 8);
+    auto railButton = [&](const QString &icon, const QString &tip, std::function<void()> fn) {
+        auto *b = new QToolButton(rail);
+        b->setToolTip(tip);
+        b->setFocusPolicy(Qt::NoFocus);
+        b->setIconSize(QSize(20, 20));
+        b->setFixedSize(34, 34);
+        connect(b, &QToolButton::clicked, this, fn);
+        rl->addWidget(b);
+        m_icons << qMakePair(b, icon);
+    };
+    railButton("menu", "Show or hide the columns", [this] {
+        if (m_panes->mode() == 2) m_panes->setMode(m_shownMode);
+        else { m_shownMode = m_panes->mode(); m_panes->setMode(2); }
+        layoutPanes();
+    });
+    railButton("panes", "Show or hide bags and books", [this] {
+        m_panes->setMode(m_panes->mode() == 0 ? 1 : 0);
+        m_shownMode = m_panes->mode();
+        layoutPanes();
+    });
+    rl->addStretch();
+    m_panes = new Panes(lib, m_body);
+    m_views = new QSplitter(Qt::Horizontal, m_body);
+    m_views->setHandleWidth(7);
     m_views->setChildrenCollapsible(false);
     m_main = makeView();
     m_views->addWidget(m_main);
-    m_split->addWidget(m_panes);
-    m_split->addWidget(m_views);
-    m_split->setStretchFactor(1, 1);
-    m_split->setSizes({560, 800});
-    v->addWidget(m_split, 1);
+    body->addWidget(rail);
+    body->addWidget(m_panes);
+    body->addWidget(m_views, 1);
+    v->addWidget(m_body, 1);
+    m_shownMode = std::clamp(Theme::get().prefs().value("panes/mode", 0).toInt(), 0, 1);
+    m_panes->setMode(m_shownMode);
     m_active = m_main;
 
     m_toast = new QLabel(central);
@@ -305,10 +335,6 @@ void MainWindow::buildTopBar() {
         });
         d.exec();
     });
-    top("panes", "panes", "Show or hide the columns", [this] {
-        m_panes->setMode(m_panes->mode() + 1);
-        layoutPanes();
-    });
 }
 
 static QFrame *separator() {
@@ -375,10 +401,16 @@ void MainWindow::buildRibbon() {
         return c;
     };
     auto format = [this](const QString &what, const QVariant &v = {}) { view()->formatText(what, v); };
-    auto colorMenu = [this, format](const QString &what, const QStringList &colors, QToolButton *at) {
+    auto colorMenu = [this, format](const QString &what, const QList<pick::Choice> &colors, QToolButton *at) {
+        const bool text = what == "color";
         QMenu m(this);
-        m.addAction(Theme::dot({}), what == "color" ? "Page ink" : "No highlight", this, [format, what] { format(what, QString()); });
-        for (const QString &c : colors) m.addAction(Theme::dot(QColor(c)), c, this, [format, what, c] { format(what, c); });
+        pick::heading(m, text ? "Text colour" : "Highlight");
+        const QTextCursor c = view()->textCursorNow();
+        const QBrush now = c.isNull() ? QBrush() : text ? c.charFormat().foreground() : c.charFormat().background();
+        auto apply = [format, what](const QString &v) { format(what, v); };
+        pick::swatches(m, colors, now.style() == Qt::NoBrush ? QString() : now.color().name(), 6, apply);
+        m.addAction(Theme::dot({}), text ? "Page ink" : "No highlight", this, [apply] { apply(QString()); });
+        pick::customColor(m, this, now.color(), apply);
         m.exec(at->mapToGlobal(QPoint(0, at->height())));
     };
 
@@ -401,11 +433,12 @@ void MainWindow::buildRibbon() {
     button("strike", "strike", {}, "Strikethrough", [format] { format("strike"); }, true);
     auto *fc = button("fcolor", "color", {}, "Font colour", [] {});
     connect(fc, &QToolButton::clicked, this, [colorMenu, fc] {
-        colorMenu("color", {"#e5534b", "#f0883e", "#e3b341", "#3fbf7f", "#4f8ff7", "#986ee2", "#ec6cb9", "#8b949e", "#ffffff", "#1d1d1f"}, fc);
+        colorMenu("color", pick::named({"#e5534b|Red", "#f0883e|Orange", "#e3b341|Yellow", "#3fbf7f|Green", "#2fb5b5|Teal", "#4f8ff7|Blue",
+                                        "#986ee2|Purple", "#ec6cb9|Pink", "#a0522d|Brown", "#8b949e|Grey", "#ffffff|White", "#1d1d1f|Black"}), fc);
     });
     auto *hc = button("hcolor", "marker", {}, "Highlight", [] {});
     connect(hc, &QToolButton::clicked, this, [colorMenu, hc] {
-        colorMenu("highlight", {"#fff3a3", "#c6f6c9", "#c4e3ff", "#ffd1e8", "#ffd8b0", "#e2d4ff"}, hc);
+        colorMenu("highlight", pick::named({"#fff3a3|Yellow", "#c6f6c9|Green", "#c4e3ff|Blue", "#ffd1e8|Pink", "#ffd8b0|Orange", "#e2d4ff|Purple"}), hc);
     });
     row->addWidget(separator());
     button({}, "bullets", {}, "Bullets", [format] { format("bullets"); });
@@ -530,11 +563,6 @@ void MainWindow::buildRibbon() {
         view()->viewport()->update();
         syncButtons();
     }, true);
-    button("finger", "finger", "Finger draws", "Off: fingers scroll and zoom", [this] {
-        m_tools.fingerDraws = !m_tools.fingerDraws;
-        saveToolState(m_tools);
-        syncButtons();
-    }, true);
 
     // ---- View
     page();
@@ -542,23 +570,20 @@ void MainWindow::buildRibbon() {
     connect(rules, &QToolButton::clicked, this, [this, rules] {
         QMenu m(this);
         const QJsonObject p = view()->paper();
-        auto opt = [&](QMenu *to, const QString &text, bool on, std::function<void()> fn) {
-            QAction *a = to->addAction(text, this, fn);
-            a->setCheckable(true);
-            a->setChecked(on);
-        };
-        for (const auto &r : ruleStyles())
-            opt(&m, r.second, p.value("rule").toString() == r.first, [this, id = r.first] { view()->setPaper("rule", id); });
-        m.addSeparator();
-        QMenu *col = m.addMenu("Line colour");
-        for (const QString &c : {"blue", "gray", "green", "red", "purple"}) {
+        pick::heading(m, "Rule lines");
+        pick::paperStyles(m, p, [this](const QString &v) { view()->setPaper("rule", v); });
+        pick::heading(m, "Line colour");
+        QList<pick::Choice> colors;
+        for (const char *c : {"blue", "gray", "green", "red", "purple"}) {
             QColor q = ruleColor(c);
             q.setAlpha(255);
-            opt(col, c, p.value("color").toString() == c, [this, c] { view()->setPaper("color", c); });
-            col->actions().last()->setIcon(Theme::dot(q));
+            colors << pick::Choice{c, c, q};
         }
-        opt(&m, "Red margin line", p.value("margin").toBool(true), [this, p] { view()->setPaper("margin", !p.value("margin").toBool(true)); });
+        pick::swatches(m, colors, p.value("color").toString("blue"), 5, [this](const QString &v) { view()->setPaper("color", v); });
         m.addSeparator();
+        QAction *margin = m.addAction("Red margin line", this, [this, p] { view()->setPaper("margin", !p.value("margin").toBool(true)); });
+        margin->setCheckable(true);
+        margin->setChecked(p.value("margin").toBool(true));
         m.addAction("Always create pages like this", this, [this] {
             Theme::get().setNewPagePaper(view()->paper());
             toast("New pages will look like this one");
@@ -568,28 +593,26 @@ void MainWindow::buildRibbon() {
     auto *bg = button({}, "palette", "Page colour", "Page colour", [] {});
     connect(bg, &QToolButton::clicked, this, [this, bg] {
         QMenu m(this);
-        m.addAction(Theme::dot({}), "No colour (follows the theme)", this, [this] { view()->setPaper("bg", QJsonValue()); });
-        auto group = [&](const QString &title, const QStringList &colors) {
-            QMenu *sub = m.addMenu(title);
-            for (const QString &c : colors) sub->addAction(Theme::dot(QColor(c)), c, this, [this, c] { view()->setPaper("bg", c); });
-        };
-        group("Dark", {"#0f1b2d", "#0d1f1f", "#12241a", "#2a0f10", "#141a33", "#10191c", "#172416", "#2e1214",
-                       "#1b1c38", "#14161f", "#1f2414", "#2a1a17", "#251634", "#2f1028", "#241f12", "#261a10"});
-        group("Light", {"#ffffff", "#fdf6e3", "#fff4e6", "#fdecef", "#f1f8e9", "#e8f5f3", "#e8f0fe", "#f3e8fd",
-                        "#fffde7", "#eceff1", "#f5f5f5", "#fbe9e7"});
-        m.addAction("Custom…", this, [this] {
-            const QColor c = QColorDialog::getColor(Qt::white, this, "Page colour");
-            if (c.isValid()) view()->setPaper("bg", c.name());
-        });
+        const QString now = view()->paper().value("bg").toString();
+        auto apply = [this](const QString &v) { view()->setPaper("bg", v); };
+        QAction *follow = m.addAction(Theme::dot({}), "Follow the theme", this, [this] { view()->setPaper("bg", QJsonValue()); });
+        follow->setCheckable(true);
+        follow->setChecked(now.isEmpty());
+        pick::heading(m, "Light paper");
+        pick::swatches(m, pick::named({"#ffffff|White", "#fdf6e3|Cream", "#fff4e6|Peach", "#fdecef|Rose", "#f1f8e9|Leaf", "#e8f5f3|Mint",
+                                       "#e8f0fe|Sky", "#f3e8fd|Lilac", "#fffde7|Lemon", "#eceff1|Mist", "#f5f5f5|Grey", "#fbe9e7|Coral"}), now, 6, apply);
+        pick::heading(m, "Dark paper");
+        pick::swatches(m, pick::named({"#0f1b2d|Navy", "#0d1f1f|Deep teal", "#12241a|Pine", "#2a0f10|Wine", "#141a33|Indigo", "#10191c|Slate",
+                                       "#172416|Moss", "#2e1214|Maroon", "#1b1c38|Night", "#14161f|Charcoal", "#1f2414|Olive", "#2a1a17|Cocoa",
+                                       "#251634|Plum", "#2f1028|Berry", "#241f12|Bronze", "#261a10|Coffee"}), now, 8, apply);
+        pick::customColor(m, this, QColor(now), apply);
         m.exec(bg->mapToGlobal(QPoint(0, bg->height())));
     });
     auto *themeBtn = button({}, "theme", "Theme", "Theme", [] {});
     connect(themeBtn, &QToolButton::clicked, this, [this, themeBtn] {
         QMenu m(this);
-        for (const Palette &p : palettes()) {
-            QAction *a = m.addAction(Theme::dot(Theme::get().c(p.paper)), p.name, this, [id = QString(p.id)] { Theme::get().setMode(id); });
-            a->setCheckable(false);
-        }
+        pick::heading(m, "Theme");
+        pick::themes(m, [](const QString &id) { Theme::get().setMode(id); });
         m.exec(themeBtn->mapToGlobal(QPoint(0, themeBtn->height())));
     });
     row->addWidget(separator());
@@ -715,26 +738,24 @@ void MainWindow::resizeEvent(QResizeEvent *e) {
 void MainWindow::layoutPanes() {
     if (!m_panes) return;
     const bool floating = width() < 1000;
+    auto *body = static_cast<QHBoxLayout *>(m_body->layout());
     if (floating != m_floating) {
         m_floating = floating;
         if (floating) {
-            m_dockedMode = m_panes->mode();
-            m_panes->setParent(centralWidget());
+            if (m_panes->mode() != 2) m_shownMode = m_panes->mode();
+            body->removeWidget(m_panes);
             m_panes->setAttribute(Qt::WA_StyledBackground);
             m_panes->setAutoFillBackground(true);
             m_panes->setMode(2);
         } else {
-            m_split->insertWidget(0, m_panes);
-            m_split->setStretchFactor(0, 0);
-            m_split->setStretchFactor(1, 1);
-            m_panes->setMode(m_dockedMode);
-            m_split->setSizes({m_dockedMode == 1 ? 260 : 590, std::max(400, width() - 590)});
+            body->insertWidget(1, m_panes);
+            m_panes->setMode(m_shownMode);
         }
     }
     if (m_floating) {
-        centralWidget()->layout()->activate();
-        const int w = std::min(m_panes->mode() == 1 ? 280 : 590, centralWidget()->width());
-        m_panes->setGeometry(0, m_split->y(), w, m_split->height());
+        body->activate();
+        const int w = std::min(m_panes->sizeHint().width(), m_body->width() - 44);
+        m_panes->setGeometry(44, 0, w, m_body->height());
         m_panes->raise();
     }
 }
@@ -757,45 +778,45 @@ void MainWindow::penEditor(int index) {
     kindHl->setCheckable(true);
     kindHl->setChecked(p.highlighter);
     m.addSeparator();
-    const QStringList colors = p.highlighter
-        ? QStringList{"#ffe14d", "#7dff9a", "#6fd3ff", "#ff9ad5", "#ffa94d", "#c9a2ff"}
-        : QStringList{"auto", "#e5534b", "#f08c3a", "#e8c547", "#3fbf7f", "#2fb5b5", "#4f8ff7", "#986ee2", "#e46fb4", "#8e8e94"};
-    auto strip = [&](QWidget *w) {
-        auto *a = new QWidgetAction(&m);
-        a->setDefaultWidget(w);
-        m.addAction(a);
-    };
-    auto *cw = new QWidget;
-    auto *cl = new QHBoxLayout(cw);
-    for (const QString &c : colors) {
-        auto *b = new QToolButton;
-        b->setIcon(Theme::dot(c == "auto" ? Theme::get().c(Theme::get().p().ink) : QColor(c)));
-        b->setCheckable(true);
-        b->setChecked(c == p.color);
-        connect(b, &QToolButton::clicked, &m, [&m, change, c] { change([c](Pen &x) { x.color = c; }); m.close(); });
-        cl->addWidget(b);
-    }
-    auto *custom = new QToolButton;
-    custom->setText("…");
-    connect(custom, &QToolButton::clicked, &m, [this, &m, change] {
-        m.close();
-        const QColor c = QColorDialog::getColor(Qt::white, this, "Ink colour");
-        if (c.isValid()) change([c](Pen &x) { x.color = c.name(); });
-    });
-    cl->addWidget(custom);
-    strip(cw);
+    const QList<pick::Choice> colors = p.highlighter
+        ? pick::named({"#ffe14d|Yellow", "#7dff9a|Green", "#6fd3ff|Blue", "#ff9ad5|Pink", "#ffa94d|Orange", "#c9a2ff|Purple"})
+        : QList<pick::Choice>{{"auto", "Page ink", Theme::get().c(Theme::get().p().ink)}}
+              + pick::named({"#e5534b|Red", "#f08c3a|Orange", "#e8c547|Yellow", "#3fbf7f|Green", "#2fb5b5|Teal", "#4f8ff7|Blue",
+                             "#986ee2|Purple", "#e46fb4|Pink", "#8e8e94|Grey"});
+    auto colour = [change](const QString &c) { change([c](Pen &x) { x.color = c; }); };
+    pick::heading(m, "Colour");
+    pick::swatches(m, colors, p.color, p.highlighter ? 6 : 5, colour);
+    pick::customColor(m, this, QColor(p.color), colour);
+    pick::heading(m, "Thickness");
     auto *sw = new QWidget;
     auto *sl = new QHBoxLayout(sw);
+    sl->setContentsMargins(6, 0, 6, 4);
     const QList<double> sizes = p.highlighter ? QList<double>{8, 14, 20, 28, 38} : QList<double>{1.5, 3, 5, 8, 12};
     for (double s : sizes) {
         auto *b = new QToolButton;
-        b->setText(QString::number(s));
+        b->setObjectName("tile");
+        QPixmap px(60, 60);
+        px.setDevicePixelRatio(2);
+        px.fill(Qt::transparent);
+        {
+            QPainter g(&px);
+            g.setRenderHint(QPainter::Antialiasing);
+            g.setPen(Qt::NoPen);
+            g.setBrush(Theme::get().c(Theme::get().p().ink));
+            const double d = p.highlighter ? 6 + s * 0.55 : 3 + s * 1.5;
+            g.drawEllipse(QPointF(15, 15), d / 2, d / 2);
+        }
+        b->setIcon(QIcon(px));
+        b->setIconSize(QSize(30, 30));
+        b->setToolTip(QString::number(s));
         b->setCheckable(true);
         b->setChecked(std::abs(p.width - s) < 0.3);
         connect(b, &QToolButton::clicked, &m, [&m, change, s] { change([s](Pen &x) { x.width = s; }); m.close(); });
         sl->addWidget(b);
     }
-    strip(sw);
+    auto *wa = new QWidgetAction(&m);
+    wa->setDefaultWidget(sw);
+    m.addAction(wa);
     m.addSeparator();
     auto shift = [this, index](int d) {
         auto list = Theme::get().pens();
@@ -837,7 +858,6 @@ void MainWindow::syncButtons() {
     check("eraser", m_tools.tool == Tool::Eraser);
     check("shape", m_tools.tool == Tool::Shape);
     check("ruler", m_tools.ruler);
-    check("finger", m_tools.fingerDraws);
     check("read", v->readOnly());
     check("a4", v->paper().value("a4").toBool());
     if (auto *o = m_buttons.value("orient")) o->setText(v->paper().value("orient").toString() == "l" ? "Landscape" : "Portrait");
@@ -863,6 +883,7 @@ void MainWindow::syncButtons() {
 }
 
 void MainWindow::restyle() {
+    qApp->setPalette(Theme::get().palette());
     qApp->setStyleSheet(Theme::get().styleSheet());
     for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second));
     for (PageView *p : {m_main, m_side})
@@ -1012,6 +1033,7 @@ void MainWindow::closeEvent(QCloseEvent *e) {
     for (PageView *p : {m_main, m_side})
         if (p) p->save();
     Theme::get().prefs().setValue("window/geometry", saveGeometry());
+    Theme::get().prefs().setValue("panes/mode", m_shownMode);
     if (!m_quitting && m_tray && Theme::get().prefs().value("server/tray", true).toBool()) {
         hide();
         e->ignore();

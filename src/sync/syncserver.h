@@ -4,6 +4,7 @@
 #include <QHostAddress>
 #include <QSet>
 #include <QTcpServer>
+#include <QThreadPool>
 #include <QTimer>
 #include <QWebSocket>
 #include <QWebSocketServer>
@@ -36,7 +37,9 @@ private:
     struct Peer { bool authed = false; bool alive = true; QString dev; };
     void onTcp();
     void onSocket();
+    /// Reading a message can take a while (a whole PDF arrives as text), so it happens off the window's thread.
     void onMessage(QWebSocket *ws, const QString &text);
+    void handle(QWebSocket *ws, const QJsonObject &msg, const QHash<QString, QByteArray> &blobs);
     void sendSince(QWebSocket *ws, qint64 since);
     void send(QWebSocket *ws, const QJsonObject &msg);
     void broadcastPending();
@@ -44,6 +47,7 @@ private:
     QByteArray statusPage() const;
 
     Library *m_lib;
+    QThreadPool m_worker; // one thread: messages keep their order
     QTcpServer m_tcp;
     QWebSocketServer m_ws;
     QHash<QWebSocket *, Peer> m_peers;
