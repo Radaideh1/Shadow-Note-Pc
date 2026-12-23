@@ -70,7 +70,13 @@ jobs:
       - name: Sync tests
         run: node tests/sync_test.mjs build/snserve
       - name: Window tests
-        run: QT_QPA_PLATFORM=offscreen ./build/ui_test
+        run: |
+          set -o pipefail
+          QT_QPA_PLATFORM=offscreen ./build/ui_test 2>&1 | tee ui.log || {
+            # the log needs a login to read; failed checks are shown on the run itself
+            { grep -E "^FAIL" ui.log; tail -3 ui.log; } | while read -r line; do echo "::error::$line"; done
+            exit 1
+          }
       - name: AppImage
         run: |
           DESTDIR="$PWD/AppDir" cmake --install build
