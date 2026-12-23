@@ -51,6 +51,12 @@ signals:
 
 private:
     void fill();
+    // open or closed is how this device looks at the tree: kept here, never in the synced record
+    bool isOpen(const QString &id) const;
+    void setOpen(const QString &id, bool open);
+    /// Where "+ Book" puts the book: the group being worked in, else the bag.
+    QString bookParent() const;
+    QString m_group;
     void addSectionAndPage(const QString &bookId);
     Tree *column(const QString &name, const QString &title, QLabel **head, QWidget **box);
     QColor colorOf(const QString &id) const;

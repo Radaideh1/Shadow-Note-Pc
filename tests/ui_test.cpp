@@ -346,10 +346,53 @@ int main(int argc, char **argv) {
         const QPoint middle = tree->visualItemRect(row).center();
         QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, middle);
         QTest::qWait(250);
-        check(lib.item(sid).value("collapsed").toBool() && view->pageId() == kept, "a click on the name closes the section");
+        row = tree->topLevelItem(0);
+        check(!row->isExpanded() && view->pageId() == kept, "a click on the name closes the section");
+        check(!lib.item(sid).value("collapsed").toBool(), "closing it is not written to the synced record");
         QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, middle);
         QTest::qWait(250);
-        check(!lib.item(sid).value("collapsed").toBool(), "and another opens it");
+        check(tree->topLevelItem(0)->isExpanded(), "and another opens it");
+    }
+
+    // ---- a group holds the books made while working in it
+    {
+        auto *panes = w.findChild<sn::Panes *>();
+        auto *books = panes->findChildren<sn::Tree *>().at(1);
+        const QString bag = lib.ancestor(view->pageId(), "bag").value("id").toString(), kept = view->pageId();
+        const QString group = lib.addItem("group", bag, "Term 1");
+        const QString inner = lib.addItem("book", group, "Circuits");
+        QTest::qWait(200);
+        auto find = [&](const QString &id) -> QTreeWidgetItem * {
+            for (int i = 0; i < books->topLevelItemCount(); ++i)
+                if (books->idOf(books->topLevelItem(i)) == id) return books->topLevelItem(i);
+            return nullptr;
+        };
+        auto click = [&](const QString &id) {
+            QTest::mouseClick(books->viewport(), Qt::LeftButton, {}, books->visualItemRect(find(id)).center());
+            QTest::qWait(QApplication::doubleClickInterval() + 100);
+        };
+        check(find(group) && find(group)->childCount() == 1 && find(group)->isExpanded(), "a book in a group sits under it");
+        click(group);
+        check(!find(group)->isExpanded(), "a click closes the group");
+        click(group);
+        check(find(group)->isExpanded(), "and another opens it");
+        QTimer::singleShot(200, [] {
+            if (auto *d = qobject_cast<QInputDialog *>(QApplication::activeModalWidget())) {
+                d->setTextValue("Signals");
+                d->accept();
+            }
+        });
+        for (QToolButton *b : panes->findChildren<QToolButton *>())
+            if (b->text() == "+  Book") b->click();
+        QTest::qWait(300);
+        check(lib.children(group, {"book"}).size() == 2, "+ Book adds into the group being worked in");
+        check(!inner.isEmpty() && !lib.item(group).value("collapsed").toBool(), "the group's record is left alone");
+        w.activateWindow();
+        check(QTest::qWaitForWindowActive(&w), "the window has the keyboard after the name box");
+        view->open(kept);
+        panes->reveal(kept);
+        QTest::qWait(200);
+        shot("18-group");
     }
 
     // ---- template, page settings, links

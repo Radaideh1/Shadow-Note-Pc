@@ -41,6 +41,7 @@ All phases 0–9 of the handoff have a first implementation. "Tested" means cove
 - A4 sheets are numbered in pairs of rows (1 over 2, then 3 over 4), not down three rows; the board has an even number of rows.
 - Line height of text does not follow the ruling.
 - A click on a section opens or closes it; its summary is in the right-click menu.
+- Open or closed (sections and groups) is kept per device; the PC does not read or write the record's `collapsed`.
 
 ## Next
 

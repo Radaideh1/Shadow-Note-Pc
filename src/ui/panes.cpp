@@ -21,7 +21,7 @@ namespace sn {
 
 Tree::Tree(QWidget *parent) : QTreeWidget(parent) {
     setHeaderHidden(true);
-    setIndentation(14);
+    setIndentation(22); // what is inside a group or section stands clearly inside
     setRootIsDecorated(false);
     setDragDropMode(QAbstractItemView::InternalMove);
     setContextMenuPolicy(Qt::CustomContextMenu);
@@ -110,7 +110,7 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     };
     adder(adders(m_bagsBox), "+  Add bag", "New bag", [this] { newItem("bag", {}); });
     auto *books = adders(m_booksBox);
-    adder(books, "+  Book", "New book, with its first section and page", [this] { newItem("book", m_bag); });
+    adder(books, "+  Book", "New book (inside the group you are in), with its first section and page", [this] { newItem("book", bookParent()); });
     adder(books, "+  Group", "New group of books", [this] { newItem("group", m_bag); });
     auto *secs = adders(m_sectionsBox);
     adder(secs, "+  Page", "New page (Ctrl+N)", [this] { newItem("page", currentSection()); }, 3)->setProperty("main", true);
@@ -130,10 +130,16 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     connect(m_books, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *i) {
         const QString id = m_books->idOf(i);
         if (m_lib->item(id).value("type").toString() == "group") {
-            m_lib->setField(id, "collapsed", !m_lib->item(id).value("collapsed").toBool());
+            const bool open = !isOpen(id);
+            m_group = open ? id : QString();
+            if (open && m_lib->children(id, {"group", "book"}).isEmpty())
+                emit toast("This group is empty — press + Book, or drag a book onto it");
+            setOpen(id, open);
             return;
         }
         m_book = id;
+        const QString holder = m_lib->item(id).value("parentId").toString();
+        m_group = m_lib->item(holder).value("type").toString() == "group" ? holder : QString();
         fill();
         QString page = Theme::get().prefs().value("last/book/" + id).toString();
         if (!m_lib->isAlive(page) || !m_lib->isInside(page, id)) {
@@ -148,9 +154,7 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     connect(m_sections, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem *i, int) {
         const QString id = m_sections->idOf(i);
         if (m_lib->item(id).value("type").toString() == "section") {
-            const bool open = !i->isExpanded();
-            i->setExpanded(open); // at once; the saved state follows
-            m_lib->setField(id, "collapsed", !open);
+            setOpen(id, !isOpen(id));
             return;
         }
         emit openPage(id);
@@ -223,6 +227,18 @@ QString Panes::currentSection() const {
     return secs.isEmpty() ? QString() : secs.first().value("id").toString();
 }
 
+bool Panes::isOpen(const QString &id) const { return !Theme::get().prefs().value("closed/" + id, false).toBool(); }
+
+void Panes::setOpen(const QString &id, bool open) {
+    if (open) Theme::get().prefs().remove("closed/" + id);
+    else Theme::get().prefs().setValue("closed/" + id, true);
+    fill();
+}
+
+QString Panes::bookParent() const {
+    return !m_group.isEmpty() && m_lib->isAlive(m_group) && m_lib->isInside(m_group, m_bag) ? m_group : m_bag;
+}
+
 void Panes::refresh() { fill(); }
 
 void Panes::fill() {
@@ -256,12 +272,13 @@ void Panes::fill() {
             const bool group = o.value("type").toString() == "group";
             auto *i = row(m_books, parent, o, group ? "IconGroup" : "IconBook");
             if (group) {
-                i->setText(0, i->text(0) + (o.value("collapsed").toBool() ? "   ▸" : "   ▾"));
+                const bool open = isOpen(o.value("id").toString());
+                i->setText(0, i->text(0) + (open ? "   ▾" : "   ▸"));
                 QFont f = i->font(0);
                 f.setBold(true);
                 i->setFont(0, f);
                 books(i, o.value("id").toString(), depth + 1);
-                i->setExpanded(!o.value("collapsed").toBool());
+                i->setExpanded(open);
             } else if (o.value("id").toString() == m_book) {
                 m_books->setCurrentItem(i);
             }
@@ -274,7 +291,7 @@ void Panes::fill() {
         for (const QJsonObject &s : m_lib->children(m_book, {"section"})) {
             const QString sid = s.value("id").toString();
             auto *si = row(m_sections, nullptr, s, "IconSection");
-            si->setText(0, si->text(0) + (s.value("collapsed").toBool() ? "   ▸" : "   ▾"));
+            si->setText(0, si->text(0) + (isOpen(sid) ? "   ▾" : "   ▸"));
             QFont f = si->font(0);
             f.setBold(true);
             si->setFont(0, f);
@@ -285,7 +302,7 @@ void Panes::fill() {
                 else if (own.isValid()) pi->setIcon(0, Theme::dot(own, 9));
                 if (p.value("id").toString() == m_current) m_sections->setCurrentItem(pi);
             }
-            si->setExpanded(!s.value("collapsed").toBool());
+            si->setExpanded(isOpen(sid));
             if (sid == m_current) m_sections->setCurrentItem(si);
         }
     m_booksHead->setText(m_bag.isEmpty() ? "Books" : m_lib->item(m_bag).value("title").toString());
@@ -336,11 +353,14 @@ void Panes::newItem(const QString &type, const QString &parentId) {
     QString title;
     if (type != "page") {
         bool ok = false;
-        title = QInputDialog::getText(this, "New " + type, "Name", QLineEdit::Normal, {}, &ok).trimmed();
+        const QString inside = parentType == "group" ? "Name (inside “" + m_lib->item(parentId).value("title").toString() + "”)" : "Name";
+        title = QInputDialog::getText(this, "New " + type, inside, QLineEdit::Normal, {}, &ok).trimmed();
         if (!ok) return;
     }
     const QString id = m_lib->addItem(type, parentId, title);
     if (id.isEmpty()) return;
+    if (parentType == "group" || parentType == "section") setOpen(parentId, true);
+    if (type == "group") m_group = id;
     if (type == "bag") { m_bag = id; m_book.clear(); }
     if (type == "book") {
         // a new book is ready to write in
@@ -430,9 +450,11 @@ void Panes::drop(const QString &id, const QString &target, int where) {
     const QString type = m_lib->item(id).value("type").toString();
     const QJsonObject t = m_lib->item(target);
     if (t.isEmpty()) return;
-    // onto a container: inside it
-    if (where == 0 && Library::canParent(t.value("type").toString(), type)) {
+    // onto a container: inside it (most of a group's row counts, so a book lands in it easily)
+    const bool intoGroup = t.value("type").toString() == "group" && type == "book";
+    if ((where == 0 || intoGroup) && Library::canParent(t.value("type").toString(), type)) {
         m_lib->move(id, target);
+        if (t.value("type").toString() == "group") setOpen(target, true);
         return;
     }
     const QString parent = t.value("parentId").toString();
