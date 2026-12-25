@@ -40,6 +40,8 @@ jobs:
         run: |
           .\build\Release\ui_test.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\build\Release\text_test.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         with:
           name: ShadowNote-windows
@@ -72,7 +74,8 @@ jobs:
       - name: Window tests
         run: |
           set -o pipefail
-          QT_QPA_PLATFORM=offscreen ./build/ui_test 2>&1 | tee ui.log || {
+          export QT_QPA_PLATFORM=offscreen
+          { ./build/ui_test && ./build/text_test; } 2>&1 | tee ui.log || {
             # the log needs a login to read; failed checks are shown on the run itself
             { grep -E "^FAIL" ui.log; tail -3 ui.log; } | while read -r line; do echo "::error::$line"; done
             exit 1

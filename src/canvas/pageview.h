@@ -10,6 +10,7 @@
 #include <QGraphicsView>
 #include <QPointer>
 #include <QSet>
+#include <QTextTable>
 #include <QTimer>
 #include <optional>
 
@@ -47,11 +48,15 @@ public:
 
 protected:
     void paint(QPainter *g, const QStyleOptionGraphicsItem *option, QWidget *widget) override;
+    bool sceneEvent(QEvent *e) override;
     void keyPressEvent(QKeyEvent *e) override;
     void focusInEvent(QFocusEvent *e) override;
     void focusOutEvent(QFocusEvent *e) override;
 
 private:
+    bool autoFormat();
+    void linkBehind(QTextCursor c);
+    void formulaBehind();
     QString m_id;
 };
 
@@ -95,6 +100,16 @@ public:
 
     // inserting
     void insertTextBox();
+    void insertTable(int rows, int columns);
+    /// Ask for a formula and put it at the cursor, or change the one that is there.
+    void editFormula();
+    bool onFormula() const;
+    /// Writing in a text box now (not in the title, not only having done so before).
+    bool inText() const { return m_lastBox && m_lastBox->view && m_lastBox->hasFocus(); }
+    void copyText(bool cut);
+    /// The format painter: the style of the text at the cursor goes to what is selected next.
+    void paintStyle(bool on);
+    bool paintingStyle() const { return m_painting; }
     void insertHtml(const QString &html, QPointF at = {-1, -1}, double width = 0);
     void insertImage(const QImage &img, QPointF at = {-1, -1});
     bool insertImageFile(const QString &path);
@@ -105,7 +120,7 @@ public:
     void pasteLink();
     void copyPageLink();
     void copyLineLink();
-    void paste();
+    void paste(bool plain = false); // plain: only the letters
     void copySelection();
     void duplicateSelection();
     void deleteSelection();
@@ -133,6 +148,8 @@ protected:
     void mouseReleaseEvent(QMouseEvent *e) override;
     void mouseDoubleClickEvent(QMouseEvent *e) override;
     void wheelEvent(QWheelEvent *e) override;
+    /// Tab belongs to the text while one is being written.
+    bool focusNextPrevChild(bool next) override { return !inText() && QGraphicsView::focusNextPrevChild(next); }
     void keyPressEvent(QKeyEvent *e) override;
     void keyReleaseEvent(QKeyEvent *e) override;
     void leaveEvent(QEvent *e) override;
@@ -149,7 +166,7 @@ private:
     enum class Src { Mouse, Pen, PenEraser, Finger };
     enum class Act {
         None, Draw, Erase, Lasso, Shape, Pan, Marquee, MoveSel, MoveImage, SizeImage, TurnImage,
-        MoveBlock, SizeBlock, PressBlock, MoveRuler, TurnRuler, Wheel, TextPass
+        MoveBlock, SizeBlock, PressBlock, SizeColumn, MoveRuler, TurnRuler, Wheel, TextPass
     };
 
     // building the scene
@@ -272,7 +289,15 @@ private:
     QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_blkBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
     QToolButton *m_pill = nullptr, *m_lockBtn = nullptr;
     QString m_ctrlSide;
+    bool m_ctrlRight = false, m_shiftRight = false;
     bool m_dirChord = false;
+    QString m_nextDir; // the direction asked for before anything was typed
+    bool m_painting = false;
+    // a column border being dragged
+    QPointer<QTextTable> m_sizeTable;
+    int m_sizeColumn = 0;
+    QList<double> m_sizeEdges;
+    bool m_sized = false;
 
     // where typing will start: a click on empty paper only puts the caret there
     std::optional<QPointF> m_caret;
@@ -280,6 +305,9 @@ private:
     QPointF newSpot() const { return m_caret ? *m_caret : viewSpot(); }
     bool startTyping(QKeyEvent *e);
     void nudge(QPointF by);
+    void widenFor(TextBox *t);
+    rich::Style styleAt(const QTextCursor &c) const;
+    void writeFrom(const QString &dir);
     void rejoinLater(const QString &blockId);
     void insertLink(TextBox *t, const QString &page, const QString &block, const QString &label);
     QString linkUnder(TextBox *t, QPointF local, QString *block) const;

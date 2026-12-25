@@ -2,6 +2,7 @@
 // errors show up (best run in an AddressSanitizer build).  stress [steps] [seed]
 // Offscreen: nothing appears, and the system clipboard is not touched.
 #include "canvas/pageview.h"
+#include "canvas/richtext.h"
 #include "core/library.h"
 #include "sync/syncserver.h"
 #include "ui/mainwindow.h"
@@ -9,11 +10,13 @@
 #include "ui/theme.h"
 #include <QApplication>
 #include <QBuffer>
+#include <QClipboard>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPdfWriter>
@@ -143,6 +146,8 @@ int main(int argc, char **argv) {
     const QString svg = "data:image/svg+xml;base64,"
                         + QString::fromLatin1(QByteArray("<svg xmlns='http://www.w3.org/2000/svg' width='80' height='50'>"
                                                          "<rect width='80' height='50' fill='#334455'/></svg>").toBase64());
+    const sn::rich::Style style{Qt::white, QColor("#7cc4ff"), Qt::gray, 18, 28};
+    int changed = 0;
     QElapsedTimer total;
     total.start();
     for (int step = 0; step < steps; ++step) {
@@ -196,17 +201,34 @@ int main(int argc, char **argv) {
         } else if (what < 74) {
             const QStringList f{"bold", "italic", "underline", "strike", "color", "highlight", "size", "font", "bullets",
                                 "numbers", "indent", "outdent", "todo", "clear", "table", "row+", "col+", "row-", "col-",
-                                "dir", "style"};
+                                "dir", "style", "align", "copystyle", "pastestyle", "sub", "sup", "grow", "row-above", "col-left",
+                                "table-", "merge", "split", "borders", "shade", "head", "even", "fit", "turn", "select-table", "select-row",
+                                "select-column", "select-cell", "row+", "col+", "merge", "split", "turn"};
             const QString name = f.at(pick(int(f.size())));
             QVariant value;
             if (name == "color" || name == "highlight") value = pick(3) ? QString("#e5534b") : QString();
             else if (name == "size") value = 10 + pick(30);
+            else if (name == "align") value = QStringList{"left", "center", "right", ""}.at(pick(4));
+            else if (name == "grow") value = pick(2) ? 1 : -1;
+            else if (name == "shade") value = pick(3) ? QString("#3c4f8ff7") : QString();
+            else if (name == "table") value = QSize(1 + pick(5), 1 + pick(5));
             else if (name == "font") value = pick(2) ? "JetBrains Mono" : "Segoe UI";
             else if (name == "dir") value = pick(2) ? "rtl" : "ltr";
             else if (name == "style") value = QStringList{"div", "h1", "h2", "h3", "pre", "blockquote"}.at(pick(6));
             v->formatText(name, value);
+            // what is saved reads back as the same
+            v->save();
+            for (const QJsonValue &b : lib.doc(v->pageId()).value("blocks").toArray()) {
+                const QString html = b.toObject().value("html").toString();
+                QTextDocument one, two;
+                sn::rich::load(&one, html, style);
+                const QString first = sn::rich::save(&one);
+                sn::rich::load(&two, first, style);
+                if (first == html && sn::rich::save(&two) == first) continue;
+                if (++changed <= 5) QTextStream(stdout) << "CHANGED after " << name << " at " << step << "\n  " << html << "\n  " << first << Qt::endl;
+            }
         } else if (what < 83) { // putting things on the page and taking them off
-            switch (pick(12)) {
+            switch (pick(15)) {
             case 0: v->insertTextBox(); break;
             case 1: {
                 QImage img(60 + pick(900), 40 + pick(600), QImage::Format_ARGB32);
@@ -222,6 +244,15 @@ int main(int argc, char **argv) {
             case 7: v->copySelection(); break;
             case 8: v->duplicateSelection(); break;
             case 9: v->deleteSelection(); break;
+            case 11: case 12: case 13: { // things copied elsewhere
+                static const QStringList texts{"### T\n\n\\\\[ \\frac{1}{x} \\\\]\n\n- a\n  - b $x^2$\n\n| a | b |\n|---|---|\n| 1 | **2** |", "one\ttwo\nthree\tfour", "plain words\n\nmore"};
+                auto *m = new QMimeData;
+                m->setText(texts.at(pick(3)));
+                if (!pick(3)) m->setHtml("<h2>H</h2><ul><li>x<ul><li>y</li></ul></li></ul><table><tr><th rowspan=2>1</th><td>2</td></tr><tr><td>3</td></tr></table><p>z</p>");
+                QApplication::clipboard()->setMimeData(m);
+                v->paste(!pick(4));
+                break;
+            }
             case 10: v->insertTemplate(svg, 80, 50, pick(2)); break;
             default:
                 if (!pick(4)) v->eraseAllInk();
@@ -278,5 +309,6 @@ int main(int argc, char **argv) {
     window.reset(); // taken down while things are still selected and focused
     server.stop();
     QTextStream(stdout) << "done: " << steps << " steps, seed " << seed << ", " << total.elapsed() / 1000 << " s" << Qt::endl;
-    return 0;
+    if (changed) QTextStream(stdout) << changed << " times the text read back differently" << Qt::endl;
+    return changed ? 1 : 0;
 }

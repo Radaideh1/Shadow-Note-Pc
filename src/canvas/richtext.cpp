@@ -1,12 +1,18 @@
 #include "richtext.h"
 #include "core/library.h"
+#include "formulas.h"
+#include "tables.h"
+#include <QAbstractTextDocumentLayout>
 #include <QFontDatabase>
 #include <QRegularExpression>
 #include <QSet>
 #include <QTextBlock>
+#include <QTextDocumentFragment>
 #include <QTextList>
 #include <QTextTable>
+#include <QPainter>
 #include <memory>
+#include <numeric>
 #include <vector>
 
 namespace sn::rich {
@@ -46,7 +52,7 @@ static QString decode(const QString &s) {
 static std::unique_ptr<Node> parse(const QString &html) {
     static const QSet<QString> voids{"br", "hr", "img", "meta", "link", "input"};
     static const QSet<QString> dropped{"script", "style", "head", "title", "iframe", "object", "svg", "noscript",
-                                       "template", "video", "audio", "canvas", "select", "textarea", "math"};
+                                       "template", "video", "audio", "canvas", "select", "textarea", "button"};
     static const QRegularExpression tagRe(
         R"RE(<!--.*?-->|<![^>]*>|<(/?)([a-zA-Z][a-zA-Z0-9:-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>)RE",
         QRegularExpression::DotMatchesEverythingOption);
@@ -118,6 +124,93 @@ static QColor cssColor(const QString &v) {
     return QColor::fromString(v);
 }
 
+static bool has(const Node &n, const char *cls) { return n.attr.value("class").split(' ').contains(QLatin1String(cls)); }
+
+static QString textOf(const Node &n) {
+    QString s = n.text;
+    for (const auto &k : n.kids) s += k->tag == "br" ? QString("\n") : textOf(*k);
+    return s;
+}
+
+static const Node *findTag(const Node &n, const QString &tag) {
+    if (n.tag == tag) return &n;
+    for (const auto &k : n.kids)
+        if (const Node *f = findTag(*k, tag)) return f;
+    return nullptr;
+}
+
+/// MathML, as browsers and Word give it, in LaTeX.
+static QString mathTex(const Node &n) {
+    const QString &t = n.tag;
+    if (t == "annotation" || t == "annotation-xml") return {};
+    if (t.isEmpty()) return n.text.simplified();
+    std::vector<const Node *> kids;
+    for (const auto &k : n.kids)
+        if (!k->tag.isEmpty() || !k->text.trimmed().isEmpty()) kids.push_back(k.get());
+    auto kid = [&](size_t i) { return i < kids.size() ? '{' + mathTex(*kids[i]) + '}' : QString("{}"); };
+    QString all;
+    for (const Node *k : kids) all += mathTex(*k) + (t == "mtr" && k != kids.back() ? " & " : t == "mtable" && k != kids.back() ? " \\\\ " : "");
+    if (t == "mfrac") return "\\frac" + kid(0) + kid(1);
+    if (t == "msup") return kid(0) + '^' + kid(1);
+    if (t == "msub") return kid(0) + '_' + kid(1);
+    if (t == "msubsup" || t == "munderover") return kid(0).mid(1).chopped(1) + '_' + kid(1) + '^' + kid(2);
+    if (t == "msqrt") return "\\sqrt{" + all + '}';
+    if (t == "mroot") return "\\sqrt[" + kid(1).mid(1).chopped(1) + ']' + kid(0);
+    if (t == "munder") return kid(0).mid(1).chopped(1) + '_' + kid(1);
+    if (t == "mover") {
+        const QString over = kids.size() > 1 ? mathTex(*kids[1]).trimmed() : QString();
+        const QString mark = over == "^" || over == QChar(0x2C6) ? "hat" : over == QChar(0xAF) || over == QChar(0x2015) || over == QChar(0x203E) ? "overline"
+                             : over == QChar(0x2192) || over == QChar(0x20D7) ? "vec" : over == QChar(0x2D9) || over == "." ? "dot" : over == "~" ? "tilde" : "";
+        return mark.isEmpty() ? "\\overset" + kid(1) + kid(0) : '\\' + mark + kid(0);
+    }
+    if (t == "mtable") return "\\begin{matrix}" + all + "\\end{matrix}";
+    if (t == "mtext" || t == "ms") return "\\text{" + textOf(n) + '}';
+    if (t == "mspace") return "\\,";
+    if (t == "mfenced") return "\\left" + n.attr.value("open", "(") + all + "\\right" + n.attr.value("close", ")");
+    if (t == "mi" && all.size() > 1) {
+        static const QSet<QString> known{"sin", "cos", "tan", "cot", "sec", "csc", "ln", "log", "exp", "lim", "max", "min", "det"};
+        return known.contains(all) ? '\\' + all + ' ' : "\\mathrm{" + all + '}';
+    }
+    if (t == "mo" && all == QString(QChar(0x2061))) return {};
+    return all;
+}
+
+/// The LaTeX of a formula drawn on a web page (KaTeX, MathJax, Gemini, plain MathML); empty when `n` is not one.
+static QString formulaIn(const Node &n, bool *ownLine) {
+    for (const char *a : {"data-math", "data-latex", "data-tex"})
+        if (const QString tex = n.attr.value(QLatin1String(a)); !tex.isEmpty()) {
+            *ownLine = n.attr.value("class").contains("block") || n.attr.value("class").contains("display");
+            return tex;
+        }
+    if (n.tag != "math") return {};
+    *ownLine = n.attr.value("display") == "block";
+    if (const Node *a = findTag(n, "annotation"); a && a->attr.value("encoding").contains("tex", Qt::CaseInsensitive)) return textOf(*a).trimmed();
+    if (const QString alt = n.attr.value("alttext"); !alt.isEmpty()) return alt;
+    return mathTex(n).trimmed();
+}
+
+bool mostlyArabic(const QString &text) {
+    int ar = 0, latin = 0;
+    for (QChar c : text) {
+        if (!c.isLetter()) continue;
+        if (c.script() == QChar::Script_Arabic) ++ar;
+        else ++latin;
+    }
+    return ar > latin;
+}
+
+// ---------------------------------------------------------------- formulas in the text
+
+static QTextCharFormat formulaFormat(QTextCharFormat cf, const QString &tex, bool ownLine, const Style &st) {
+    cf.setObjectType(MathObject);
+    cf.setProperty(TexProp, tex.simplified());
+    cf.setProperty(TexLineProp, ownLine);
+    cf.setProperty(TexInkProp, st.ink);
+    cf.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+    if (!cf.hasProperty(QTextFormat::FontPixelSize)) cf.setProperty(QTextFormat::FontPixelSize, st.size);
+    return cf;
+}
+
 // ---------------------------------------------------------------- HTML -> document
 
 static double headingScale(const QString &tag) {
@@ -144,27 +237,54 @@ static void styleBlock(QTextBlockFormat &bf, const QString &tag, const Style &st
 static void styleForTag(QTextCharFormat &cf, const QString &tag, const Style &st) {
     cf.setProperty(QTextFormat::FontPixelSize, int(std::round(st.size * headingScale(tag))));
     if (tag == "h1" || tag == "h2" || tag == "h3") cf.setFontWeight(QFont::DemiBold);
-    if (tag == "h3") cf.setForeground(st.accent);
+    if (tag == "h3" || tag == "blockquote") {
+        cf.setForeground(tag == "h3" ? st.accent : st.mute);
+        cf.setProperty(AutoInkProp, true);
+    }
     if (tag == "pre") cf.setFontFamilies({monoFamily()});
-    if (tag == "blockquote") cf.setForeground(st.mute);
+}
+
+static Qt::Alignment alignmentOf(const QString &align) {
+    return align == "center" ? Qt::AlignHCenter : align == "right" ? Qt::AlignRight | Qt::AlignAbsolute
+         : align == "left" ? Qt::AlignLeft | Qt::AlignAbsolute : Qt::Alignment(Qt::AlignLeft);
+}
+
+/// left | center | right, from the attributes of a tag.
+static QString alignIn(const Node &n) {
+    QString a = styles(n.attr.value("style")).value("text-align").toLower();
+    if (a.isEmpty()) a = n.attr.value("align").toLower();
+    for (const QString &part : n.attr.value("data-id").split('-'))
+        if (n.attr.value("data-id").startsWith("x-") && part.size() == 2 && part[0] == 'a')
+            a = part[1] == 'c' ? "center" : part[1] == 'r' ? "right" : "left";
+    return a == "center" || a == "right" || a == "left" ? a : QString();
 }
 
 struct Builder {
     QTextCursor c;
     Style st;
     bool fresh = true; // the current block is still empty and unused
+    bool pasting = false; // from another program, not from a note
+    bool split = false; // what comes next starts a line of its own (after a formula that has one)
+    QString lastDir = "auto";
+    QTextList *wordList = nullptr; // the list made of Word's numbered paragraphs
 
     void startBlock(const QString &tag, const Node *n, const QString &dir, QTextCharFormat cf) {
         QTextBlockFormat bf;
         styleBlock(bf, tag, st);
         const QString d = n && n->attr.contains("dir") ? n->attr.value("dir").toLower() : dir;
+        split = false;
+        lastDir = dir;
         bf.setProperty(DirProp, d);
+        if (const QString a = n ? alignIn(*n) : QString(); !a.isEmpty() && !(pasting && a == "left")) {
+            bf.setProperty(AlignProp, a);
+            bf.setAlignment(alignmentOf(a));
+        }
         bf.setLayoutDirection(d == "rtl" ? Qt::RightToLeft : d == "ltr" ? Qt::LeftToRight : Qt::LayoutDirectionAuto);
-        if (n && n->attr.contains("data-id")) bf.setProperty(IdProp, n->attr.value("data-id"));
+        if (n && n->attr.contains("data-id") && n->tag != "td" && n->tag != "th") bf.setProperty(IdProp, n->attr.value("data-id"));
         styleForTag(cf, tag, st);
         if (fresh) {
             c.setBlockFormat(bf);
-            c.setBlockCharFormat(cf);
+            setLineFormat(c, cf);
             c.setCharFormat(cf);
         } else {
             c.insertBlock(bf, cf);
@@ -178,9 +298,39 @@ struct Builder {
         return b.contains(t);
     }
 
-    void insert(const QString &text, const QTextCharFormat &cf) {
+    void insert(QString text, const QTextCharFormat &cf) {
+        if (split) {
+            text = text.trimmed();
+            if (text.isEmpty()) return;
+            startBlock("div", nullptr, lastDir, cf);
+        }
         fresh = false;
         c.insertText(text, cf);
+    }
+
+    void formula(const QString &tex, bool ownLine, const QTextCharFormat &cf, const QString &dir, const QString &tag) {
+        if (tex.trimmed().isEmpty()) return;
+        const bool apart = ownLine && pasting && tag != "li"; // in a list it stays with its item, and what is stored stays as it was
+        if ((apart && !c.block().text().trimmed().isEmpty()) || split) startBlock("div", nullptr, dir, cf);
+        fresh = false;
+        c.insertText(QString(QChar::ObjectReplacementCharacter), formulaFormat(cf, tex, ownLine, st));
+        if (apart) { split = true; lastDir = dir; }
+    }
+
+    /// Words, with the formulas written among them.
+    void words(const QString &t, const QTextCharFormat &cf, const QString &dir, const QString &tag) {
+        static const QRegularExpression math(R"RE((\\{1,2})(?:\((.+?)\1\)|\[(.+?)\1\]))RE");
+        qsizetype last = 0;
+        if (tag != "pre" && !cf.boolProperty(CodeProp) && t.contains('\\')) {
+            auto it = math.globalMatch(t);
+            while (it.hasNext()) {
+                const auto m = it.next();
+                if (m.capturedStart() > last) insert(t.mid(last, m.capturedStart() - last), cf);
+                formula(m.captured(2) + m.captured(3), !m.captured(3).isEmpty(), cf, dir, tag);
+                last = m.capturedEnd();
+            }
+        }
+        if (last < t.size()) insert(last ? t.mid(last) : t, cf);
     }
 
     void children(const Node &n, const QTextCharFormat &cf, const QString &dir, const QString &tag, int depth) {
@@ -193,6 +343,10 @@ struct Builder {
                 startBlock("div", nullptr, dir, cf);
             }
             node(k, cf, dir, tag, depth, i + 1 == n.kids.size());
+            if (k.tag == "span" && k.attr.value("class").contains("todo")) { // a space between the box and its words
+                const Node *next = i + 1 < n.kids.size() ? n.kids[i + 1].get() : nullptr;
+                if (!next || !next->tag.isEmpty() || next->text.isEmpty() || !next->text[0].isSpace()) insert(" ", cf);
+            }
             afterBlock = block;
         }
     }
@@ -207,19 +361,26 @@ struct Builder {
             } else {
                 t.replace("\r", "").replace('\n', QChar::LineSeparator);
             }
-            if (!t.isEmpty()) insert(t, cf);
+            if (!t.isEmpty()) words(t, cf, dir, tag);
             return;
         }
         const QString &t = n.tag;
+        if (has(n, "katex-html") || t == "annotation") return; // the drawn copy of a formula
+        if (bool own = false; t == "math" || (pasting && !n.attr.isEmpty())) {
+            if (const QString tex = formulaIn(n, &own); !tex.isEmpty() || t == "math") { formula(tex, own, cf, dir, tag); return; }
+        }
         if (t == "br") {
+            if (split) return;
             if (!isLast) insert(QString(QChar::LineSeparator), cf);
             else fresh = false;
             return;
         }
         if (n.attr.contains("style")) {
             const auto s = styles(n.attr.value("style"));
-            if (s.contains("color")) cf.setForeground(cssColor(s.value("color")));
-            if (s.contains("background-color")) cf.setBackground(cssColor(s.value("background-color")));
+            if (pasting && (s.value("mso-list") == "Ignore" || s.value("display") == "none")) return;
+            if (pasting && s.contains("direction") && !n.attr.contains("dir")) dir = s.value("direction").toLower() == "rtl" ? "rtl" : "ltr";
+            if (const QColor col = cssColor(s.value("color")); col.isValid()) { cf.setForeground(col); cf.clearProperty(AutoInkProp); }
+            if (const QColor col = cssColor(s.value("background-color")); col.isValid() && col.alpha() && t != "td" && t != "th") cf.setBackground(col);
             if (s.contains("font-size")) {
                 const QString v = s.value("font-size");
                 const double px = v.endsWith("px") ? v.chopped(2).toDouble() : v.endsWith("pt") ? v.chopped(2).toDouble() * 4 / 3 : 0;
@@ -237,7 +398,8 @@ struct Builder {
             if (deco.contains("underline")) cf.setFontUnderline(true);
             if (deco.contains("line-through")) cf.setFontStrikeOut(true);
         }
-        if (t == "b" || t == "strong") cf.setFontWeight(QFont::Bold);
+        const bool lightB = styles(n.attr.value("style")).value("font-weight") == "normal"; // Google Docs wraps everything in one
+        if ((t == "b" || t == "strong") && !lightB) cf.setFontWeight(QFont::Bold);
         else if (t == "i" || t == "em") cf.setFontItalic(true);
         else if (t == "u") cf.setFontUnderline(true);
         else if (t == "s" || t == "strike" || t == "del") cf.setFontStrikeOut(true);
@@ -257,7 +419,6 @@ struct Builder {
             box.setForeground(on ? st.accent : st.mute);
             box.setFontFamilies({"Segoe UI Symbol"});
             insert(QString(QChar(on ? 0x2611 : 0x2610)), box);
-            insert(" ", cf);
             return;
         } else if (t == "a") {
             if (n.attr.value("class").contains("nlink")) {
@@ -311,61 +472,147 @@ struct Builder {
             }
             return;
         }
-        if (t == "table") {
-            std::vector<const Node *> rows;
-            std::function<void(const Node &)> find = [&](const Node &x) {
-                for (const auto &kid : x.kids) {
-                    if (kid->tag == "tr") rows.push_back(kid.get());
-                    else if (kid->tag == "thead" || kid->tag == "tbody") find(*kid);
-                }
-            };
-            find(n);
-            auto cells = [](const Node *row) {
-                std::vector<const Node *> v;
-                for (const auto &kid : row->kids)
-                    if (kid->tag == "td" || kid->tag == "th") v.push_back(kid.get());
-                return v;
-            };
-            int cols = 1;
-            for (const Node *r : rows) cols = std::max<int>(cols, int(cells(r).size()));
-            if (rows.empty()) return;
-            QTextTableFormat tf;
-            tf.setBorder(1);
-            tf.setBorderCollapse(true);
-            tf.setCellPadding(4);
-            tf.setBorderBrush(st.mute);
-            tf.setWidth(QTextLength(QTextLength::PercentageLength, 100));
-            QTextTable *table = c.insertTable(int(rows.size()), std::min(cols, 40), tf);
-            for (int r = 0; r < table->rows(); ++r) {
-                const auto v = cells(rows[r]);
-                for (int k = 0; k < int(v.size()) && k < table->columns(); ++k) {
-                    c = table->cellAt(r, k).firstCursorPosition();
-                    fresh = true;
-                    QTextCharFormat cell = cf;
-                    if (v[k]->tag == "th") cell.setFontWeight(QFont::Bold);
-                    startBlock("div", v[k], dir, cell);
-                    children(*v[k], cell, dir, "div", depth);
-                }
-            }
-            c = table->lastCursorPosition();
-            c.movePosition(QTextCursor::NextBlock);
-            fresh = true;
+        if (t == "table") { table(n, cf, dir, depth); return; }
+        if (pasting && t == "p" && styles(n.attr.value("style")).value("mso-list").startsWith("l")) { wordItem(n, cf, dir, depth); return; }
+        wordList = nullptr;
+        if (pasting && t == "pre") { // only the code, without the bar above it
+            const Node *code = findTag(n, "code");
+            startBlock("pre", &n, "ltr", cf);
+            styleForTag(cf, "pre", st);
+            QString text = textOf(code ? *code : n);
+            while (text.endsWith('\n')) text.chop(1);
+            insert(text.remove('\r').replace('\n', QChar::LineSeparator), cf);
             return;
         }
         if (isBlockTag(t)) {
-            const QString bt = t == "h4" || t == "h5" || t == "h6" ? QStringLiteral("h3") : t;
-            const bool wrapper = !n.kids.empty() && !n.kids.front()->tag.isEmpty() && isBlockTag(n.kids.front()->tag);
-            if (!wrapper) startBlock(bt, &n, dir, cf);
-            else if (n.attr.contains("dir")) dir = n.attr.value("dir").toLower();
+            QString bt = t == "h4" || t == "h5" || t == "h6" ? QStringLiteral("h3") : t;
+            if (tag == "blockquote" && (t == "p" || t == "div")) bt = tag;
+            startBlock(bt, &n, dir, cf);
+            if (n.attr.contains("dir")) dir = n.attr.value("dir").toLower();
             styleForTag(cf, bt, st);
+            fresh = true; // a block inside takes this line over
             children(n, cf, dir, bt, depth);
+            fresh = false;
             return;
         }
         for (size_t i = 0; i < n.kids.size(); ++i) node(*n.kids[i], cf, dir, tag, depth, isLast && i + 1 == n.kids.size());
     }
+
+    /// Word writes its lists as paragraphs with a mark in front.
+    void wordItem(const Node &n, const QTextCharFormat &cf, const QString &dir, int depth) {
+        static const QRegularExpression level("level(\\d+)");
+        const QString how = styles(n.attr.value("style")).value("mso-list");
+        const int deep = std::max(1, level.match(how).captured(1).toInt());
+        std::function<QString(const Node &)> mark = [&](const Node &x) -> QString {
+            if (styles(x.attr.value("style")).value("mso-list") == "Ignore") return textOf(x).trimmed();
+            for (const auto &k : x.kids)
+                if (const QString m = mark(*k); !m.isEmpty()) return m;
+            return {};
+        };
+        static const QRegularExpression counted("^\\(?[0-9a-zA-Z]{1,4}[.)]");
+        startBlock("li", &n, dir, cf);
+        QTextListFormat lf;
+        lf.setStyle(counted.match(mark(n)).hasMatch() ? QTextListFormat::ListDecimal : QTextListFormat::ListDisc);
+        lf.setIndent(deep);
+        if (wordList && wordList->format().indent() == deep && wordList->format().style() == lf.style()) wordList->add(c.block());
+        else wordList = c.createList(lf);
+        for (const auto &k : n.kids) node(*k, cf, dir, "li", depth + 1, k.get() == n.kids.back().get());
+    }
+
+    QTextTable *table(const Node &n, const QTextCharFormat &cf, const QString &around, int depth) {
+        std::vector<const Node *> rows;
+        std::function<void(const Node &)> find = [&](const Node &x) {
+            for (const auto &kid : x.kids) {
+                if (kid->tag == "tr") rows.push_back(kid.get());
+                else if (kid->tag == "thead" || kid->tag == "tbody" || kid->tag == "tfoot") find(*kid);
+            }
+        };
+        find(n);
+        // where each cell stands, the joined ones pushing the others along
+        struct Cell { const Node *n; int row, col, rows, cols; double width; };
+        std::vector<Cell> cells;
+        QSet<QPair<int, int>> taken;
+        int cols = 0;
+        const int count = std::min<int>(int(rows.size()), 2000);
+        for (int r = 0; r < count; ++r) {
+            int at = 0;
+            for (const auto &kid : rows[size_t(r)]->kids) {
+                if (kid->tag != "td" && kid->tag != "th") continue;
+                while (taken.contains({r, at})) ++at;
+                Cell cell{kid.get(), r, at, 1, std::clamp(kid->attr.value("colspan").toInt(), 1, 60), 0};
+                cell.rows = kid->attr.value("rowspan").toInt();
+                const QString w = styles(kid->attr.value("style")).value("width");
+                if (w.endsWith('%') && !pasting) cell.width = w.chopped(1).toDouble();
+                const QString code = kid->attr.value("data-id");
+                if (code.startsWith("x-"))
+                    for (const QString &part : code.split('-')) {
+                        if (part.startsWith('r')) cell.rows = std::max(cell.rows, part.mid(1).toInt());
+                        if (part.startsWith('w')) cell.width = part.mid(1).toDouble();
+                    }
+                cell.rows = std::clamp(cell.rows, 1, count - r);
+                if (at + cell.cols > 60) break;
+                for (int y = 0; y < cell.rows; ++y)
+                    for (int x = 0; x < cell.cols; ++x) taken.insert({r + y, at + x});
+                at += cell.cols;
+                cols = std::max(cols, at);
+                cells.push_back(cell);
+            }
+        }
+        if (cells.empty() || cols == 0) return nullptr;
+        QString d = n.attr.value("dir").toLower();
+        if (pasting && d != "rtl" && d != "ltr") d = around == "rtl" || around == "ltr" ? around : mostlyArabic(textOf(n)) ? "rtl" : "ltr";
+        const bool right = d == "rtl";
+        // on a line of its own, after what is there already
+        if (!fresh && !c.block().text().isEmpty()) c.movePosition(QTextCursor::EndOfBlock);
+        split = false;
+        QTextTable *t = tbl::create(c, count, cols, right, st);
+        QTextTableFormat tf = t->format();
+        if (n.attr.value("data-id") == "x-nb") tf.setProperty(TablePlainProp, true);
+        QList<double> widths(cols, 0.0);
+        for (const Cell &k : cells)
+            if (k.row == 0 && k.width > 0)
+                for (int x = 0; x < k.cols; ++x) widths[right ? cols - 1 - k.col - x : k.col + x] = k.width / k.cols;
+        if (!widths.contains(0.0)) {
+            const double sum = std::accumulate(widths.begin(), widths.end(), 0.0);
+            QList<QTextLength> lengths;
+            for (double w : std::as_const(widths)) lengths << QTextLength(QTextLength::PercentageLength, w * 100 / sum);
+            tf.setColumnWidthConstraints(lengths);
+        }
+        t->setFormat(tf);
+        for (const Cell &k : cells)
+            if (k.rows > 1 || k.cols > 1) t->mergeCells(k.row, right ? cols - k.col - k.cols : k.col, k.rows, k.cols);
+        for (const Cell &k : cells) {
+            QTextTableCell cell = t->cellAt(k.row, right ? cols - k.col - k.cols : k.col);
+            QTextCharFormat look = cell.format();
+            if (k.n->tag == "th") look.setProperty(HeadProp, true);
+            const QString shade = styles(k.n->attr.value("style")).value("background-color");
+            if (!pasting && cssColor(shade).isValid()) look.setProperty(ShadeProp, cssColor(shade));
+            cell.setFormat(look);
+            c = cell.firstCursorPosition();
+            fresh = true;
+            QTextCharFormat text = cf;
+            if (k.n->tag == "th") {
+                text.setFontWeight(QFont::Bold);
+                text.setForeground(st.accent);
+                text.setProperty(AutoInkProp, true);
+            }
+            const QString cd = k.n->attr.contains("dir") ? k.n->attr.value("dir").toLower() : QString("auto");
+            startBlock("div", k.n, cd, text);
+            fresh = true;
+            children(*k.n, text, cd, "div", depth);
+            split = false;
+        }
+        tbl::dress(t, st);
+        c = t->lastCursorPosition();
+        c.movePosition(QTextCursor::NextBlock);
+        fresh = true;
+        return t;
+    }
 };
 
-void load(QTextDocument *doc, const QString &html, const Style &st) {
+static void freeSpaces(QTextDocument *doc);
+
+static void build(QTextDocument *doc, const QString &html, const Style &st, bool pasting) {
     doc->setUndoRedoEnabled(false);
     doc->clear();
     doc->setDocumentMargin(0);
@@ -378,7 +625,7 @@ void load(QTextDocument *doc, const QString &html, const Style &st) {
     opt.setTextDirection(Qt::LayoutDirectionAuto);
     doc->setDefaultTextOption(opt);
 
-    Builder b{QTextCursor(doc), st, true};
+    Builder b{QTextCursor(doc), st, true, pasting};
     const auto root = parse(html);
     QTextCharFormat cf;
     cf.setProperty(QTextFormat::FontPixelSize, st.size);
@@ -389,9 +636,34 @@ void load(QTextDocument *doc, const QString &html, const Style &st) {
         b.fresh = true;
     }
     b.children(*root, cf, "auto", "div", 0);
+    if (!pasting) freeSpaces(doc);
+    centreFormulas(doc);
     join(doc);
+    doc->documentLayout()->registerHandler(MathObject, Formulas::get()); // last: with a layout there, every step above would lay the text out
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
+}
+
+void load(QTextDocument *doc, const QString &html, const Style &st) { build(doc, html, st, false); }
+
+static bool isFormula(const QTextCharFormat &cf) { return cf.objectType() == MathObject; }
+
+void centreFormulas(QTextDocument *doc) {
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        const QString text = b.text();
+        if (!text.contains(QChar::ObjectReplacementCharacter) || b.textList()) continue;
+        if (b.blockFormat().hasProperty(AlignProp)) continue;
+        QTextCursor c(b);
+        c.movePosition(QTextCursor::NextCharacter);
+        const bool alone = text.trimmed().size() == 1 && isFormula(c.charFormat()) && c.charFormat().boolProperty(TexLineProp);
+        const Qt::Alignment want = alone ? Qt::AlignHCenter : Qt::AlignLeft;
+        if (alone == (b.blockFormat().alignment() == Qt::AlignHCenter) || (!alone && b.blockFormat().alignment() != Qt::AlignHCenter)) continue;
+        QTextBlockFormat f;
+        f.setAlignment(want);
+        c.joinPreviousEditBlock();
+        c.mergeBlockFormat(f);
+        c.endEditBlock();
+    }
 }
 
 // ---------------------------------------------------------------- joined letters
@@ -483,13 +755,38 @@ static QString colorCss(const QColor &c) {
                             : QString("rgba(%1,%2,%3,%4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(c.alphaF(), 0, 'f', 2);
 }
 
+static bool endsWords(const QString &line, qsizetype i) {
+    return i < 0 || i >= line.size() || line[i] == ' ' || line[i] == QChar::Nbsp || line[i] == QChar::LineSeparator;
+}
+
+/// Fixed spaces that stand for several in a row, or for one at the end of a line, are ordinary again.
+static void freeSpaces(QTextDocument *doc) {
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        const QString line = b.text();
+        if (!line.contains(QChar::Nbsp)) continue;
+        for (qsizetype i = 0; i < line.size(); ++i) {
+            if (line[i] != QChar::Nbsp || !(endsWords(line, i - 1) || endsWords(line, i + 1))) continue;
+            QTextCursor c(b);
+            c.setPosition(b.position() + int(i));
+            c.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor);
+            c.insertText(" ", c.charFormat());
+        }
+    }
+}
+
 static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseSize) {
     QString out;
+    const QString line = block.text();
     for (auto it = block.begin(); !it.atEnd(); ++it) {
         const QTextFragment fr = it.fragment();
         if (!fr.isValid()) continue;
         const QTextCharFormat cf = fr.charFormat();
-        QString text = plain(fr.text());
+        QString text = fr.text();
+        // HTML joins spaces into one and drops those at the ends: the ones that count are written as fixed
+        if (tag != "pre")
+            for (qsizetype i = 0, at = fr.position() - block.position(); i < text.size(); ++i, ++at)
+                if (text[i] == ' ' && (endsWords(line, at - 1) || at + 1 >= line.size() || line[at + 1] == QChar::LineSeparator)) text[i] = QChar::Nbsp;
+        text = plain(text);
         if (text.isEmpty()) continue;
         if (cf.hasProperty(TodoProp)) {
             for (QChar ch : text)
@@ -497,6 +794,10 @@ static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseS
             continue;
         }
         QString html = esc(text);
+        if (isFormula(cf)) {
+            const QString one = esc((cf.boolProperty(TexLineProp) ? "\\[" : "\\(") + cf.stringProperty(TexProp) + (cf.boolProperty(TexLineProp) ? "\\]" : "\\)"));
+            html = one.repeated(text.count(QChar::ObjectReplacementCharacter));
+        }
         html.replace(QChar::LineSeparator, tag == "pre" ? "\n" : "<br>").remove(QChar::ObjectReplacementCharacter);
         if (cf.hasProperty(LinkPProp)) {
             out += QString("<a class=\"nlink\" contenteditable=\"false\" data-p=\"%1\" data-b=\"%2\" href=\"#\">%3</a>")
@@ -507,9 +808,10 @@ static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseS
         QStringList css;
         const bool link = cf.isAnchor() && !cf.anchorHref().isEmpty();
         const bool mark = cf.boolProperty(MarkProp);
-        const bool defaultFg = tag == "h3" || tag == "blockquote" || link || mark;
+        const bool own = !cf.boolProperty(AutoInkProp);
+        const bool defaultFg = !own || link || mark;
         if (!defaultFg && cf.hasProperty(QTextFormat::ForegroundBrush)) css << "color:" + colorCss(cf.foreground().color());
-        if (cf.hasProperty(QTextFormat::BackgroundBrush) && !(mark && cf.background().color() == QColor("#fff3a3")))
+        if (cf.background().style() != Qt::NoBrush && !(mark && cf.background().color() == QColor("#fff3a3")))
             css << "background-color:" + colorCss(cf.background().color());
         const int px = cf.intProperty(QTextFormat::FontPixelSize);
         if (px && px != int(std::round(baseSize * headingScale(tag)))) css << QString("font-size:%1px").arg(px);
@@ -520,7 +822,7 @@ static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseS
         if (!css.isEmpty()) html = "<span style=\"" + css.join(';') + "\">" + html + "</span>";
         if (code) html = "<code>" + html + "</code>";
         if (mark) html = "<mark>" + html + "</mark>";
-        if (cf.fontWeight() >= QFont::Bold && !heading) html = "<b>" + html + "</b>";
+        if (cf.fontWeight() >= QFont::Bold && !heading && !(cf.boolProperty(AutoInkProp) && tag == "th")) html = "<b>" + html + "</b>";
         if (cf.fontItalic()) html = "<i>" + html + "</i>";
         if (cf.fontUnderline() && !link) html = "<u>" + html + "</u>";
         if (cf.fontStrikeOut()) html = "<s>" + html + "</s>";
@@ -548,12 +850,87 @@ static QString attrs(const QTextBlock &b, QSet<QString> &ids) {
         c.endEditBlock();
     }
     ids.insert(id);
-    return QString(" dir=\"%1\" data-id=\"%2\"").arg(dir, esc(id));
+    const QString align = bf.stringProperty(AlignProp);
+    return QString(" dir=\"%1\" data-id=\"%2\"").arg(dir, esc(id)) + (align.isEmpty() ? QString() : " style=\"text-align:" + align + '"');
 }
 
-static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids);
+static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids, bool head = false);
 
-static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids) {
+static QString tableOut(QTextTable *t, int baseSize, QSet<QString> &ids) {
+    const bool right = tbl::rtl(t);
+    const QTextTableFormat tf = t->format();
+    QString out = "<table";
+    if (right) out += " dir=\"rtl\"";
+    if (tf.boolProperty(TablePlainProp)) out += " data-id=\"x-nb\"";
+    out += "><tbody>";
+    const auto widths = tf.columnWidthConstraints();
+    const int cols = t->columns();
+    for (int r = 0; r < t->rows(); ++r) {
+        out += "<tr>";
+        for (int i = 0; i < cols; ++i) {
+            const int c = right ? cols - 1 - i : i;
+            const QTextTableCell cell = t->cellAt(r, c);
+            const int first = right ? cell.column() + cell.columnSpan() - 1 : cell.column();
+            if (cell.row() != r || first != c) continue;
+            const QTextCharFormat look = cell.format();
+            const bool head = look.boolProperty(HeadProp);
+            // one plain line is written straight into the cell
+            int lines = 0;
+            for (auto k = cell.begin(); !k.atEnd(); ++k) lines += k.currentFrame() ? 2 : 1;
+            const QTextBlock b = cell.firstCursorPosition().block();
+            const QTextBlockFormat bf = b.blockFormat();
+            const QString tag = bf.stringProperty(TagProp);
+            const bool simple = lines == 1 && !b.textList() && (tag.isEmpty() || tag == "div" || tag == "p") && bf.stringProperty(IdProp).isEmpty();
+            QStringList css, code;
+            QString at;
+            if (simple) {
+                const QString dir = bf.stringProperty(DirProp), align = bf.stringProperty(AlignProp);
+                if (dir == "rtl" || dir == "ltr") at += " dir=\"" + dir + '"';
+                if (!align.isEmpty()) { css << "text-align:" + align; code << QString("a") + align[0]; }
+            }
+            if (cell.columnSpan() > 1) at += QString(" colspan=\"%1\"").arg(cell.columnSpan());
+            if (cell.rowSpan() > 1) { at += QString(" rowspan=\"%1\"").arg(cell.rowSpan()); code << QString("r%1").arg(cell.rowSpan()); }
+            if (look.hasProperty(ShadeProp)) css << "background-color:" + colorCss(look.colorProperty(ShadeProp));
+            if (r == 0 && widths.size() == cols && widths[0].type() == QTextLength::PercentageLength) {
+                double w = 0;
+                for (int k = cell.column(); k < cell.column() + cell.columnSpan(); ++k) w += widths[k].rawValue();
+                const int whole = std::max(1, int(std::round(w)));
+                css << QString("width:%1%").arg(whole);
+                code << QString("w%1").arg(whole);
+            }
+            if (!css.isEmpty()) at += " style=\"" + css.join(';') + '"';
+            if (!code.isEmpty()) at += " data-id=\"x-" + code.join('-') + '"';
+            const QString name = head ? "th" : "td";
+            out += '<' + name + at + '>' + (simple ? inlineHtml(b, head ? "th" : "div", baseSize) : framesHtml(cell.begin(), baseSize, ids, head))
+                   + "</" + name + '>';
+        }
+        out += "</tr>";
+    }
+    return out + "</tbody></table>";
+}
+
+QString tableHtml(QTextTable *t) {
+    QSet<QString> ids;
+    return tableOut(t, t->document()->defaultFont().pixelSize(), ids);
+}
+
+QTextTable *insertTable(QTextCursor &c, const QString &html, const Style &st) {
+    const auto root = parse(html);
+    const Node *n = findTag(*root, "table");
+    if (!n) return nullptr;
+    c.movePosition(QTextCursor::EndOfBlock);
+    Builder b{c, st, true};
+    QTextCharFormat cf;
+    cf.setProperty(QTextFormat::FontPixelSize, st.size);
+    QTextTable *made = b.table(*n, cf, "auto", 0);
+    // the table left a line of its own behind it: one is enough, unless another table follows
+    QTextCursor after = b.c;
+    if (made && after.block().text().isEmpty() && after.block().next().isValid() && c.document()->characterAt(after.position()) == QChar::ParagraphSeparator)
+        after.deleteChar();
+    return made;
+}
+
+static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids, bool head) {
     QString out;
     QStringList open; // list tags
     auto closeLists = [&](int to) {
@@ -563,25 +940,7 @@ static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &
         if (QTextFrame *f = it.currentFrame()) {
             closeLists(0);
             if (auto *t = qobject_cast<QTextTable *>(f)) {
-                out += "<table><tbody>";
-                for (int r = 0; r < t->rows(); ++r) {
-                    out += "<tr>";
-                    for (int c = 0; c < t->columns(); ++c) {
-                        const QTextTableCell cell = t->cellAt(r, c);
-                        if (cell.row() != r || cell.column() != c) continue;
-                        QString inner;
-                        for (auto i = cell.begin(); !i.atEnd(); ++i) {
-                            const QTextBlock b = i.currentBlock();
-                            if (!b.isValid()) continue;
-                            if (!inner.isEmpty()) inner += "<br>";
-                            inner += inlineHtml(b, "div", baseSize);
-                        }
-                        out += cell.columnSpan() > 1 ? QString("<td colspan=\"%1\">").arg(cell.columnSpan()) : QString("<td>");
-                        out += inner + "</td>";
-                    }
-                    out += "</tr>";
-                }
-                out += "</tbody></table>";
+                out += tableOut(t, baseSize, ids);
             }
             continue;
         }
@@ -607,8 +966,10 @@ static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &
         // a table is always followed by an empty line in the editor; it is not stored
         if (b.text().isEmpty() && !b.next().isValid() && b.previous().isValid()
             && QTextCursor(b.previous()).currentTable()) continue;
+        // and one that opens with a table has an empty line in front, for the same reason
+        if (b.text().isEmpty() && b.position() == 0 && b.next().isValid() && QTextCursor(b.next()).currentTable()) continue;
         if (tag == "hr") { out += "<hr>"; continue; }
-        const QString in = inlineHtml(b, tag, baseSize);
+        const QString in = inlineHtml(b, head && tag == "div" ? "th" : tag, baseSize);
         out += "<" + tag + attrs(b, ids) + ">" + (in.isEmpty() ? "<br>" : in) + "</" + tag + ">";
     }
     closeLists(0);
@@ -620,40 +981,271 @@ QString save(QTextDocument *doc) {
     return framesHtml(doc->rootFrame()->begin(), doc->defaultFont().pixelSize(), ids);
 }
 
+// ---------------------------------------------------------------- what a cursor covers
+
+QList<QPair<int, int>> ranges(const QTextCursor &c) {
+    QList<QPair<int, int>> out;
+    if (!c.hasSelection()) return {{c.position(), c.position()}};
+    if (QTextTable *t = c.hasComplexSelection() ? c.currentTable() : nullptr) {
+        const tbl::Range s = tbl::selected(c, t);
+        for (int r = s.row; r < s.row + s.rows; ++r)
+            for (int k = s.column; k < s.column + s.columns; ++k) {
+                const QTextTableCell cell = t->cellAt(r, k);
+                const QPair<int, int> p{cell.firstPosition(), cell.lastPosition()};
+                if (!out.contains(p)) out << p;
+            }
+        return out;
+    }
+    return {{c.selectionStart(), c.selectionEnd()}};
+}
+
+QList<QTextBlock> blocks(const QTextCursor &c) {
+    QList<QTextBlock> out;
+    for (const auto &[from, to] : ranges(c))
+        for (QTextBlock b = c.document()->findBlock(from); b.isValid() && b.position() <= to; b = b.next()) {
+            if (b.position() == to && to > from && b.position() > from) break; // only its start was reached
+            out << b;
+        }
+    return out;
+}
+
+void reformat(QTextCursor &c, const std::function<void(QTextCharFormat &)> &change) {
+    if (!c.hasSelection()) {
+        QTextCharFormat cf = typing(c.charFormat());
+        change(cf);
+        c.setCharFormat(cf);
+        if (c.block().text().isEmpty()) setLineFormat(c, cf);
+        return;
+    }
+    struct Piece { int from, to; QTextCharFormat cf; };
+    QList<Piece> pieces;
+    QList<QTextBlock> empty;
+    for (const auto &[from, to] : ranges(c))
+        for (QTextBlock b = c.document()->findBlock(from); b.isValid() && b.position() <= to; b = b.next()) {
+            if (b.text().isEmpty()) empty << b;
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment fr = it.fragment();
+                const int a = std::max(from, fr.position()), z = std::min(to, fr.position() + fr.length());
+                if (a < z) pieces << Piece{a, z, fr.charFormat()};
+            }
+        }
+    QTextCursor e(c.document());
+    e.beginEditBlock();
+    for (Piece &p : pieces) {
+        QTextCharFormat cf = p.cf;
+        change(cf);
+        if (isFormula(p.cf)) cf.setVerticalAlignment(QTextCharFormat::AlignMiddle);
+        e.setPosition(p.from);
+        e.setPosition(p.to, QTextCursor::KeepAnchor);
+        e.setCharFormat(cf);
+    }
+    for (const QTextBlock &b : std::as_const(empty)) {
+        QTextCharFormat cf = b.charFormat();
+        change(cf);
+        setLineFormat(QTextCursor(b), cf);
+    }
+    e.endEditBlock();
+}
+
+static constexpr QChar kCellMark(0xFDD0);
+static bool startsCell(const QTextBlock &b) { return b.position() > 0 && b.document()->characterAt(b.position() - 1) == kCellMark; }
+
+/// What belongs to the cell and not to the words in it.
+static QList<int> cellProperties(const QTextCharFormat &f) {
+    QList<int> out;
+    const auto all = f.properties();
+    for (auto it = all.cbegin(); it != all.cend(); ++it)
+        if ((it.key() >= QTextFormat::TableCellRowSpan && it.key() <= QTextFormat::TableCellRightBorderStyle + 8) || it.key() == HeadProp || it.key() == ShadeProp)
+            out << it.key();
+    return out;
+}
+
+void setLineFormat(QTextCursor c, QTextCharFormat cf) {
+    const QTextBlock b = c.block();
+    // Qt keeps the format of a cell's first line in the cell's own: joined cells, header and shading must stay.
+    // (Found by the mark the cell begins with: the cursor knows of a new table only once the edit is over.)
+    if (startsCell(b)) {
+        const QTextCharFormat was = b.charFormat();
+        for (int p : cellProperties(was)) cf.setProperty(p, was.property(p));
+        cf.setProperty(QTextFormat::ObjectType, QTextFormat::TableCellObject);
+        if (was.hasProperty(QTextFormat::BackgroundBrush)) cf.setBackground(was.background());
+        else cf.clearBackground();
+    }
+    c.setBlockCharFormat(cf);
+}
+
+QTextCharFormat typing(QTextCharFormat cf) {
+    if (const QList<int> cell = cellProperties(cf); !cell.isEmpty()) {
+        for (int p : cell) cf.clearProperty(p);
+        cf.clearBackground();
+    }
+    if (isFormula(cf) || cf.hasProperty(TexProp)) cf.clearProperty(QTextFormat::TextVerticalAlignment);
+    if (cf.hasProperty(TodoProp) || cf.hasProperty(LinkPProp)) {
+        cf.clearForeground();
+        cf.clearBackground();
+        if (cf.hasProperty(TodoProp)) cf.clearProperty(QTextFormat::FontFamilies);
+    }
+    for (int p : {int(QTextFormat::ObjectType), int(TexProp), int(TexLineProp), int(TexInkProp), int(TodoProp), int(LinkPProp), int(LinkBProp)})
+        cf.clearProperty(p);
+    return cf;
+}
+
 void setBlockTag(QTextCursor c, const QString &tag, const Style &st) {
     c.beginEditBlock();
-    QTextBlockFormat bf = c.blockFormat();
-    styleBlock(bf, tag, st);
-    c.setBlockFormat(bf);
-    QTextCursor all = c;
-    all.movePosition(QTextCursor::StartOfBlock);
-    all.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-    QTextCharFormat cf;
-    cf.setProperty(QTextFormat::FontPixelSize, st.size);
-    cf.setFontWeight(QFont::Normal);
-    cf.setForeground(st.ink);
-    cf.setFontFamilies({c.document()->defaultFont().family()});
-    styleForTag(cf, tag, st);
-    all.mergeCharFormat(cf);
-    all.mergeBlockCharFormat(cf);
+    for (const QTextBlock &b : blocks(c)) {
+        if (QTextList *l = b.textList(); l && tag != "div") l->remove(b);
+        QTextCursor one(b);
+        QTextBlockFormat bf = b.blockFormat();
+        styleBlock(bf, tag, st);
+        bf.clearProperty(QTextFormat::BlockTrailingHorizontalRulerWidth);
+        one.setBlockFormat(bf);
+        // the look of the old kind of line goes; what was coloured or made bold by hand stays
+        auto look = [&](QTextCharFormat &cf) {
+            if (cf.boolProperty(AutoInkProp)) { cf.clearForeground(); cf.clearProperty(AutoInkProp); }
+            if (cf.fontWeight() == QFont::DemiBold) cf.clearProperty(QTextFormat::FontWeight);
+            if (cf.fontFamilies().toStringList().contains(monoFamily()) && !cf.boolProperty(CodeProp)) cf.clearProperty(QTextFormat::FontFamilies);
+            cf.setProperty(QTextFormat::FontPixelSize, st.size);
+            const QBrush chosen = cf.foreground();
+            const bool coloured = cf.hasProperty(QTextFormat::ForegroundBrush);
+            styleForTag(cf, tag, st);
+            if (coloured) { cf.setForeground(chosen); cf.clearProperty(AutoInkProp); }
+        };
+        one.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        if (one.hasSelection()) reformat(one, look);
+        QTextCharFormat cf = b.charFormat();
+        look(cf);
+        setLineFormat(QTextCursor(b), cf);
+    }
+    c.endEditBlock();
+}
+
+static void eachLine(QTextCursor c, const std::function<void(QTextBlockFormat &)> &change) {
+    c.beginEditBlock();
+    for (const QTextBlock &b : blocks(c)) {
+        QTextBlockFormat bf = b.blockFormat();
+        change(bf);
+        QTextCursor(b).setBlockFormat(bf);
+    }
     c.endEditBlock();
 }
 
 void setDirection(QTextCursor c, const QString &dir) {
-    QTextBlockFormat bf;
-    bf.setProperty(DirProp, dir);
-    bf.setLayoutDirection(dir == "rtl" ? Qt::RightToLeft : dir == "ltr" ? Qt::LeftToRight : Qt::LayoutDirectionAuto);
-    c.mergeBlockFormat(bf);
+    eachLine(c, [&](QTextBlockFormat &bf) {
+        bf.setProperty(DirProp, dir);
+        bf.setLayoutDirection(dir == "rtl" ? Qt::RightToLeft : dir == "ltr" ? Qt::LeftToRight : Qt::LayoutDirectionAuto);
+        // the line goes to the side it is written from
+        if (bf.stringProperty(AlignProp) != "center") {
+            bf.clearProperty(AlignProp);
+            if (bf.alignment() != Qt::AlignHCenter) bf.setAlignment(Qt::AlignLeft);
+        }
+    });
+}
+
+void setAlign(QTextCursor c, const QString &align) {
+    eachLine(c, [&](QTextBlockFormat &bf) {
+        if (align.isEmpty()) bf.clearProperty(AlignProp);
+        else bf.setProperty(AlignProp, align);
+        bf.setAlignment(alignmentOf(align));
+    });
+}
+
+void insertFormula(QTextCursor &c, const QString &tex, bool ownLine, const Style &st) {
+    c.beginEditBlock();
+    const QTextCharFormat cf = typing(c.charFormat());
+    c.insertText(QString(QChar::ObjectReplacementCharacter), formulaFormat(cf, tex, ownLine, st));
+    c.endEditBlock();
+    c.setCharFormat(cf);
+    centreFormulas(c.document());
+}
+
+// ---------------------------------------------------------------- copy and paste
+
+QString selected(const QTextCursor &c) {
+    QTextDocument tmp;
+    tmp.setDefaultFont(c.document()->defaultFont());
+    tmp.setUndoRedoEnabled(false);
+    QTextCursor(&tmp).insertFragment(c.selection());
+    return save(&tmp);
+}
+
+QString forClipboard(QString html) {
+    static const QRegularExpression ids(" (data-id|contenteditable)=\"[^\"]*\"");
+    html.remove(ids);
+    html.replace("<table", "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse\"");
+    return html;
+}
+
+QString selectedText(const QTextCursor &c) {
+    QString out;
+    const QTextTable *lastTable = nullptr;
+    int lastRow = -1, lastCell = -1;
+    const auto parts = ranges(c);
+    bool first = true;
+    for (const auto &[from, to] : parts)
+        for (QTextBlock b = c.document()->findBlock(from); b.isValid() && b.position() <= to; b = b.next()) {
+            const QTextCursor at(b);
+            const QTextTable *t = at.currentTable();
+            const QTextTableCell cell = t ? t->cellAt(at) : QTextTableCell();
+            if (!first) out += t && t == lastTable && cell.row() == lastRow ? (cell.firstPosition() == lastCell ? ' ' : '\t') : '\n';
+            first = false;
+            lastTable = t;
+            lastRow = t ? cell.row() : -1;
+            lastCell = t ? cell.firstPosition() : -1;
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment fr = it.fragment();
+                const int a = std::max(from, fr.position()), z = std::min(to, fr.position() + fr.length());
+                if (a >= z) continue;
+                const QTextCharFormat cf = fr.charFormat();
+                if (isFormula(cf)) out += "\\(" + cf.stringProperty(TexProp) + "\\)";
+                else out += plain(fr.text().mid(a - fr.position(), z - a)).replace(QChar::LineSeparator, '\n');
+            }
+        }
+    return out;
+}
+
+void insert(QTextCursor &c, const QString &html, const Style &st) {
+    QTextDocument tmp;
+    load(&tmp, html, st);
+    for (auto b = tmp.begin(); b.isValid(); b = b.next()) { // pasted lines get their own ids
+        QTextCursor bc(b);
+        QTextBlockFormat bf = bc.blockFormat();
+        bf.clearProperty(IdProp);
+        bc.setBlockFormat(bf);
+    }
+    c.beginEditBlock();
+    if (c.hasSelection()) c.removeSelectedText();
+    const int start = c.position();
+    const bool onEmpty = c.block().text().isEmpty();
+    const bool lines = tmp.blockCount() > 1 || !QTextCursor(tmp.begin()).blockFormat().stringProperty(TagProp).startsWith("div")
+                       || tmp.begin().blockFormat().alignment() == Qt::AlignHCenter;
+    const QTextBlockFormat firstLine = tmp.begin().blockFormat();
+    QTextList *list = tmp.begin().textList();
+    const QTextListFormat listLook = list ? list->format() : QTextListFormat();
+    c.insertFragment(QTextDocumentFragment(&tmp));
+    if (onEmpty && lines) { // Qt leaves the look of the line it was put on
+        QTextCursor f(c.document());
+        f.setPosition(start);
+        if (list && !f.currentList()) {
+            QTextList *next = f.block().next().textList();
+            f.setBlockFormat(firstLine);
+            if (next && next->format().style() == listLook.style() && next->format().indent() == listLook.indent()) next->add(f.block());
+            else f.createList(listLook);
+        } else if (!list) {
+            f.setBlockFormat(firstLine);
+        }
+    }
+    c.endEditBlock();
+    centreFormulas(c.document());
 }
 
 QString cleanPaste(const QString &html) {
     QTextDocument doc;
     Style st;
     st.ink = Qt::black;
-    load(&doc, html, st);
+    build(&doc, html, st, true);
     // pasted text takes the page's own colours and fonts
-    QTextCursor all(&doc);
-    all.select(QTextCursor::Document);
+    struct Piece { int from, to; QTextCharFormat cf; };
+    QList<Piece> pieces;
     for (auto b = doc.begin(); b.isValid(); b = b.next())
         for (auto it = b.begin(); !it.atEnd(); ++it) {
             const QTextFragment fr = it.fragment();
@@ -663,11 +1255,14 @@ QString cleanPaste(const QString &html) {
             cf.clearBackground();
             cf.clearProperty(QTextFormat::FontFamilies);
             cf.clearProperty(QTextFormat::FontPixelSize);
-            QTextCursor c(&doc);
-            c.setPosition(fr.position());
-            c.setPosition(fr.position() + fr.length(), QTextCursor::KeepAnchor);
-            c.setCharFormat(cf);
+            pieces << Piece{fr.position(), fr.position() + fr.length(), cf};
         }
+    QTextCursor c(&doc);
+    for (const Piece &p : std::as_const(pieces)) {
+        c.setPosition(p.from);
+        c.setPosition(p.to, QTextCursor::KeepAnchor);
+        c.setCharFormat(p.cf);
+    }
     return save(&doc);
 }
 

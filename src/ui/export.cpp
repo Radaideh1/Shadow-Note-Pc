@@ -9,6 +9,7 @@
 #include <QRegion>
 #include <QSet>
 #include <QTemporaryDir>
+#include <QTextTable>
 #include <cmath>
 #ifdef SN_QPDF
 #include <qpdf/QPDF.hh>
@@ -57,6 +58,27 @@ static QList<Cell> exportCells(const PageView &v, const QList<PdfRect> &pdfs, co
 /// Where a source PDF page goes on an output sheet, in fractions of the sheet (origin top-left).
 struct Under { int sheet; QString file; int index; QRectF at, clip; };
 
+/// Shading picked for a dark page is made light, or black words would be lost on it.
+static void printTables(QTextFrame *frame) {
+    for (QTextFrame *f : frame->childFrames()) {
+        if (auto *t = qobject_cast<QTextTable *>(f))
+            for (int r = 0; r < t->rows(); ++r)
+                for (int c = 0; c < t->columns(); ++c) {
+                    QTextTableCell cell = t->cellAt(r, c);
+                    if (cell.row() != r || cell.column() != c || cell.format().background().style() == Qt::NoBrush) continue;
+                    QTextCharFormat cf = cell.format();
+                    QColor q = cf.background().color();
+                    const double k = q.alphaF();
+                    auto mix = [&](int v) { return int(255 - (255 - v) * k); };
+                    q = QColor(mix(q.red()), mix(q.green()), mix(q.blue()));
+                    if (q.lightness() < 170) q.setHsl(q.hslHue(), q.hslSaturation(), 215);
+                    cf.setBackground(q);
+                    cell.setFormat(cf);
+                }
+        printTables(f);
+    }
+}
+
 /// Paints the sheets. With `under`, PDF pages are left out and noted there instead.
 static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *under) {
     const PageData &d = v.data();
@@ -83,6 +105,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
                 c.setPosition(fr.position() + fr.length(), QTextCursor::KeepAnchor);
                 c.setCharFormat(cf);
             }
+        printTables(doc->rootFrame());
         heights.insert(b.value("id").toString(), doc->size().height());
         texts.push_back({std::move(doc), QPointF(b.value("x").toDouble(), b.value("y").toDouble())});
     }

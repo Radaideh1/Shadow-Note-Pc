@@ -1,5 +1,6 @@
 // Pen, mouse, touch and keys on the page: drawing, erasing, lasso, shapes, the ruler and the tool wheel.
 #include "pageview.h"
+#include "tables.h"
 #include "ui/theme.h"
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -152,6 +153,10 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
                 const QRectF r = t->sceneBoundingRect();
                 if (!r.adjusted(-ring, -ring - 8, ring + 6, ring).contains(s)) continue;
                 hover = r;
+                if (QTextTable *tb = nullptr; r.contains(s) && tbl::edgeAt(t->document(), t->mapFromScene(s), 4 / zoom(), &tb) > 0) {
+                    shape = Qt::SplitHCursor;
+                    continue;
+                }
                 if (s.x() > r.right() - 2 / zoom()) shape = Qt::SizeHorCursor;
                 else if (r.contains(s) && t->hasFocus()) shape = Qt::IBeamCursor;
                 else shape = Qt::SizeAllCursor;
@@ -176,6 +181,11 @@ void PageView::mouseReleaseEvent(QMouseEvent *e) {
     if (m_act == Act::TextPass) {
         QGraphicsView::mouseReleaseEvent(e);
         m_act = Act::None;
+        if (m_painting && inText() && textCursorNow().hasSelection()) {
+            formatText("pastestyle");
+            paintStyle(false);
+        }
+        emit stateChanged(); // the ribbon shows what is under the cursor
         return;
     }
     release(e->position());
@@ -210,8 +220,25 @@ QString PageView::linkUnder(TextBox *t, QPointF local, QString *block) const {
 }
 
 void PageView::mouseDoubleClickEvent(QMouseEvent *e) {
-    if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) QGraphicsView::mouseDoubleClickEvent(e);
-    else mousePressEvent(e);
+    if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) {
+        // on a formula: change it
+        if (TextBox *t = m_lastBox; t && inText()) {
+            QTextDocument *doc = t->document();
+            const int pos = doc->documentLayout()->hitTest(t->mapFromScene(toScene(e->position())), Qt::ExactHit);
+            for (int at : {pos, pos - 1}) {
+                if (at < 0) continue;
+                QTextCursor c(doc);
+                c.setPosition(at);
+                if (!c.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor) || c.charFormat().objectType() != rich::MathObject) continue;
+                t->setTextCursor(c);
+                m_act = Act::None;
+                QTimer::singleShot(0, this, [this] { editFormula(); }); // once the click is over
+                return;
+            }
+        }
+        QGraphicsView::mouseDoubleClickEvent(e);
+        emit stateChanged();
+    } else mousePressEvent(e);
 }
 
 // ---------------------------------------------------------------- one pointer: press, move, release
@@ -226,6 +253,7 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
     m_act = Act::None;
     m_hover = {};
     if (m_caret) { m_caret.reset(); viewport()->update(); }
+    m_nextDir.clear();
 
     if (m_wheelOpen) { // a tap on the open wheel picks, a tap outside closes
         const int i = wheelAt(vp);
@@ -304,6 +332,14 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
             }
             clearSelection();
             const QPointF local = t->mapFromScene(s);
+            if (QTextTable *tb = nullptr; (m_sizeColumn = tbl::edgeAt(t->document(), local, 4 / z, &tb)) > 0) {
+                m_sizeTable = tb;
+                m_sizeEdges = tbl::edges(tb);
+                m_sized = false;
+                m_lastBox = t;
+                m_act = Act::SizeColumn;
+                return;
+            }
             QString line;
             const QString page = linkUnder(t, local, &line);
             if (!page.isEmpty()) { emit linkActivated(page, line); return; }
@@ -543,6 +579,20 @@ void PageView::move(QPointF vp, double pressure) {
             viewport()->update();
         }
         break;
+    case Act::SizeColumn:
+        if (TextBox *t = m_lastBox; t && t->view && m_sizeTable && m_sizeColumn + 1 < m_sizeEdges.size()) {
+            const double x = std::clamp(t->mapFromScene(s).x(), m_sizeEdges[m_sizeColumn - 1] + 24, std::max(m_sizeEdges[m_sizeColumn - 1] + 24, m_sizeEdges[m_sizeColumn + 1] - 24));
+            QList<double> now = m_sizeEdges;
+            now[m_sizeColumn] = x;
+            // one undo step, however long the drag
+            QTextCursor c(t->document());
+            if (std::exchange(m_sized, true)) c.joinPreviousEditBlock();
+            else c.beginEditBlock();
+            tbl::setEdges(m_sizeTable, now);
+            c.endEditBlock();
+            viewport()->update();
+        }
+        break;
     case Act::MoveRuler:
         m_rulerPos += d;
         viewport()->update();
@@ -617,6 +667,7 @@ void PageView::release(QPointF vp) {
             QTextCursor c = t->textCursor();
             if (pos >= 0) c.setPosition(pos);
             t->setTextCursor(c);
+            emit stateChanged();
         }
         break;
     case Act::Marquee:
@@ -940,13 +991,74 @@ void PageView::wheelEvent(QWheelEvent *e) {
     QGraphicsView::wheelEvent(e);
 }
 
+/// The Latin letter of the key pressed with Ctrl, whatever language the keyboard is in.
+static int latinKey(const QKeyEvent *e) {
+    if (!(e->modifiers() & Qt::ControlModifier) || e->key() < 0x80 || e->key() >= Qt::Key_Escape) return e->key();
+    const quint32 vk = e->nativeVirtualKey();
+#ifdef Q_OS_WIN
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) return int(vk);
+    if (vk == 0xBE) return Qt::Key_Period;
+    if (vk == 0xBC) return Qt::Key_Comma;
+    if (vk == 0xBF) return Qt::Key_Slash;
+#else
+    Q_UNUSED(vk);
+    static const char *rows[]{"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+    static const quint32 from[]{24, 38, 52};
+    for (int i = 0; i < 3; ++i)
+        if (const quint32 k = e->nativeScanCode(); k >= from[i] && k < from[i] + strlen(rows[i])) return rows[i][k - from[i]];
+#endif
+    return e->key();
+}
+
+static bool rightSide(const QKeyEvent *e) {
+    const quint32 code = e->nativeScanCode();
+    if (e->key() == Qt::Key_Control) return code == 0x11D || code == 105 || e->nativeVirtualKey() == 0xA3;
+    return code == 0x36 || code == 0x136 || code == 62 || e->nativeVirtualKey() == 0xA1;
+}
+
+/// Write from this side: the lines at the cursor, or what will be typed at the caret.
+void PageView::writeFrom(const QString &dir) {
+    if (m_readOnly) return;
+    if (inText()) { formatText("dir", dir); return; }
+    if (m_title && m_scene.focusItem() == m_title) {
+        QTextBlockFormat f;
+        f.setLayoutDirection(dir == "rtl" ? Qt::RightToLeft : Qt::LeftToRight);
+        const bool was = std::exchange(m_loading, true); // only how it is shown
+        m_title->textCursor().mergeBlockFormat(f);
+        m_loading = was;
+        return;
+    }
+    if (m_caret) {
+        m_nextDir = dir;
+        emit toast(dir == "rtl" ? "Writing from the right" : "Writing from the left");
+        viewport()->update();
+    }
+}
+
 void PageView::keyPressEvent(QKeyEvent *e) {
-    // Right Ctrl + Shift: right to left.  Left Ctrl + Shift: left to right (as in Windows).
-    if (e->key() == Qt::Key_Control) {
-        m_ctrlSide = e->nativeScanCode() == 0x11D || e->nativeScanCode() == 105 ? "rtl" : "ltr";
-        m_dirChord = e->modifiers() & Qt::ShiftModifier;
-    } else if (e->key() == Qt::Key_Shift) {
-        m_dirChord = e->modifiers() & Qt::ControlModifier;
+    // with an Arabic keyboard a shortcut arrives as the Arabic letter on that key: it is the key that counts
+    if (const int latin = latinKey(e); latin != e->key()) {
+        QKeyEvent same(e->type(), latin, e->modifiers(), e->nativeScanCode(), e->nativeVirtualKey(), e->nativeModifiers(), e->text(), e->isAutoRepeat(), quint16(e->count()));
+        keyPressEvent(&same);
+        e->setAccepted(same.isAccepted());
+        return;
+    }
+    // Ctrl + Shift at the right of the keyboard: right to left; at the left: left to right.
+    // Where an Arabic keyboard is installed Windows' own signal for it comes as a key of its own.
+    if (e->key() == Qt::Key_Direction_R || e->key() == Qt::Key_Direction_L) {
+        m_dirChord = false;
+        writeFrom(e->key() == Qt::Key_Direction_R ? "rtl" : "ltr");
+        return;
+    }
+    if (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift) {
+        if (!e->isAutoRepeat()) {
+            const bool shift = e->key() == Qt::Key_Shift;
+            const bool both = e->modifiers() & (shift ? Qt::ControlModifier : Qt::ShiftModifier);
+            (shift ? m_shiftRight : m_ctrlRight) = rightSide(e);
+            if (!both) (shift ? m_ctrlRight : m_shiftRight) = false; // the first of the two
+            m_dirChord = both && !(e->modifiers() & Qt::AltModifier);
+            m_ctrlSide = m_shiftRight || m_ctrlRight ? "rtl" : "ltr"; // either one from the right side will do
+        }
     } else {
         m_dirChord = false;
     }
@@ -966,6 +1078,7 @@ void PageView::keyPressEvent(QKeyEvent *e) {
     if (shiftZ || e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
     else if (e->matches(QKeySequence::Undo)) undo();
     else if (e->matches(QKeySequence::Copy)) copySelection();
+    else if (e->key() == Qt::Key_V && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier)) paste(true);
     else if (e->matches(QKeySequence::Paste)) paste();
     else if (e->key() == Qt::Key_D && e->modifiers() == Qt::ControlModifier) duplicateSelection();
     else if (e->matches(QKeySequence::SelectAll)) selectInside(QPolygonF(QRectF(QPointF(0, 0), m_board)), true);
@@ -983,9 +1096,9 @@ void PageView::keyPressEvent(QKeyEvent *e) {
 }
 
 void PageView::keyReleaseEvent(QKeyEvent *e) {
-    if (m_dirChord && (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift) && m_scene.focusItem()) {
+    if (m_dirChord && !e->isAutoRepeat() && (e->key() == Qt::Key_Control || e->key() == Qt::Key_Shift)) {
         m_dirChord = false;
-        formatText("dir", m_ctrlSide);
+        writeFrom(m_ctrlSide);
     }
     QGraphicsView::keyReleaseEvent(e);
 }
@@ -995,27 +1108,31 @@ void PageView::contextMenuEvent(QContextMenuEvent *e) {
     QMenu m(this);
     const bool inText = m_scene.focusItem() && m_lastBox;
     if (inText) {
-        auto copy = [this](bool cut) {
-            QTextCursor c = textCursorNow();
-            if (!c.hasSelection()) return;
-            auto *md = new QMimeData;
-            md->setText(rich::plain(c.selection().toPlainText()));
-            md->setHtml(rich::plain(c.selection().toHtml()));
-            QApplication::clipboard()->setMimeData(md);
-            if (cut) c.removeSelectedText();
-        };
-        m.addAction("Cut", this, [copy] { copy(true); });
-        m.addAction("Copy", this, [copy] { copy(false); });
+        m.addAction("Cut", this, [this] { copyText(true); });
+        m.addAction("Copy", this, [this] { copyText(false); });
     }
     m.addAction("Paste", this, [this] { paste(); });
+    m.addAction("Paste text only", this, [this] { paste(true); });
     m.addSeparator();
     if (inText) {
         m.addAction("Copy link to this line", this, [this] { copyLineLink(); });
         if (textCursorNow().currentTable()) {
-            m.addAction("Insert row below", this, [this] { formatText("row+"); });
-            m.addAction("Insert column", this, [this] { formatText("col+"); });
-            m.addAction("Delete row", this, [this] { formatText("row-"); });
-            m.addAction("Delete column", this, [this] { formatText("col-"); });
+            QMenu *tb = m.addMenu("Table");
+            auto item = [&](const char *text, const char *what) { tb->addAction(text, this, [this, what] { formatText(what); }); };
+            item("Insert row above", "row-above");
+            item("Insert row below", "row+");
+            item("Insert column on the left", "col-left");
+            item("Insert column on the right", "col+");
+            tb->addSeparator();
+            item("Merge cells", "merge");
+            item("Split cell", "split");
+            tb->addSeparator();
+            item("Delete row", "row-");
+            item("Delete column", "col-");
+            item("Delete table", "table-");
+        }
+        if (onFormula()) {
+            m.addAction("Edit equation…", this, [this] { editFormula(); });
         }
     }
     m.addAction("Copy page link", this, [this] { copyPageLink(); });

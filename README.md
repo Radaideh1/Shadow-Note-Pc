@@ -9,6 +9,8 @@ A note-taking app for Windows and Linux that is also the sync server for the iPa
 - حقائب ← مجموعات ← دفاتر ← أقسام ← صفحات، بثلاثة أعمدة وشريط أدوات (Home / Insert / Draw / View)
 - صفحة من 6 × 3 أوراق A4 مع أنماط التسطير وألوان الصفحة و7 ثيمات
 - حبر (أقلام بالضغط، تظليل، ممحاة، لاسو، أشكال، مسطرة، عجلة أدوات)، ومربعات نص عربي/إنجليزي، وصور، وقوالب
+- جداول مع شريط Table خاص بها (إضافة وحذف ودمج وتقسيم وتظليل واتجاه)، ومعادلات LaTeX، ولصق إجابات ChatGPT وغيره (Markdown ومعادلات وجداول) منسّقة
+- اختصارات الكتابة: `Ctrl+Shift` من يمين لوحة المفاتيح أو يسارها لاتجاه الكتابة، `Ctrl+Alt+C` و`Ctrl+Alt+V` لنسخ شكل النص ولصقه، `Ctrl+Shift+V` للصق النص وحده، `Alt+=` لمعادلة
 - PDF مع الكتابة فوقه، طباعة وحفظ PDF
 - عرض مقسوم، بحث، سلة محذوفات، نسخ احتياطية يومية
 
@@ -61,6 +63,10 @@ node tests\sync_test.mjs build\Release\snserve.exe
 
 ```powershell
 .\build\Release\ui_test.exe
+```
+
+```powershell
+.\build\Release\text_test.exe
 ```
 
 `ui_test` يحتاج مجلد `bin` الخاص بـ Qt في `PATH`.

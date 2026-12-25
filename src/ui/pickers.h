@@ -27,6 +27,9 @@ void paperStyles(QMenu &m, const QJsonObject &paper, std::function<void(const QS
 QPixmap themeCard(const char *id, bool current, const QSize &size = {132, 92});
 void themes(QMenu &m, std::function<void(const QString &)> chosen);
 
+/// Squares to run the pointer over: how many columns and rows a new table gets.
+void tableSize(QMenu &m, std::function<void(int rows, int columns)> chosen);
+
 QList<Choice> named(const QStringList &hexAndNames); // "#rrggbb|Name"
 
 } // namespace sn::pick

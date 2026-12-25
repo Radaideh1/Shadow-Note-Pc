@@ -1,9 +1,16 @@
 // Text boxes: the allowed HTML subset <-> QTextDocument, without losing line ids, directions,
-// to-dos or page links.
+// to-dos, page links, tables or formulas.
+//
+// The web and iPad versions keep only the tags and attributes they know, so what they would drop is written in a
+// form that survives them: a formula is stored as the LaTeX it came from, \( … \) or \[ … \], and the parts of a
+// table they have no word for (joined rows, widths, hidden borders) are repeated in its data-id.
 #pragma once
 #include <QColor>
 #include <QTextCursor>
 #include <QTextDocument>
+#include <functional>
+
+class QTextTable;
 
 namespace sn::rich {
 
@@ -15,8 +22,19 @@ enum Prop {
     MarkProp,    // <mark>
     TodoProp,    // 0 | 1 (the box character)
     LinkPProp,   // nlink page
-    LinkBProp    // nlink line
+    LinkBProp,   // nlink line
+    AlignProp,   // "left" | "center" | "right" when chosen (block)
+    AutoInkProp, // colour and weight come from the place (heading, table header), not from the person
+    TexProp,     // the LaTeX of a formula
+    TexLineProp, // a formula on a line of its own
+    TexInkProp,  // its colour when none is chosen
+    TableRtlProp,   // first column on the right (table)
+    TablePlainProp, // borders hidden (table)
+    HeadProp,    // <th> (cell)
+    ShadeProp    // the chosen shading (cell)
 };
+
+constexpr int MathObject = QTextFormat::UserObject + 1;
 
 struct Style {
     QColor ink;
@@ -29,9 +47,32 @@ struct Style {
 void load(QTextDocument *doc, const QString &html, const Style &style);
 /// Lines without an id get one.
 QString save(QTextDocument *doc);
-/// Apply the look of a block tag (heading sizes, code, quote) to the block under the cursor.
+/// The selected part, in the stored form.
+QString selected(const QTextCursor &cursor);
+/// The same, for other programs: tables with visible borders.
+QString forClipboard(QString html);
+/// The words of the selection; cells are parted by tabs, formulas are given as LaTeX.
+QString selectedText(const QTextCursor &cursor);
+/// Put stored HTML at the cursor, as new lines of its own document.
+void insert(QTextCursor &cursor, const QString &html, const Style &style);
+
+/// The stretches of text a selection covers: one for each cell when cells are selected.
+QList<QPair<int, int>> ranges(const QTextCursor &cursor);
+QList<QTextBlock> blocks(const QTextCursor &cursor);
+/// Change the format of everything selected, or of what is typed next.
+void reformat(QTextCursor &cursor, const std::function<void(QTextCharFormat &)> &change);
+/// A format without what belongs to one character only (a to-do box, a link, a formula).
+QTextCharFormat typing(QTextCharFormat format);
+/// The format an empty line begins with. Use this, not setBlockCharFormat: it leaves table cells as they are.
+void setLineFormat(QTextCursor line, QTextCharFormat format);
+
+/// Apply the look of a block tag (heading sizes, code, quote) to the lines the cursor covers.
 void setBlockTag(QTextCursor cursor, const QString &tag, const Style &style);
 void setDirection(QTextCursor cursor, const QString &dir);
+void setAlign(QTextCursor cursor, const QString &align);
+void insertFormula(QTextCursor &cursor, const QString &tex, bool ownLine, const Style &style);
+/// Formulas alone on their line stand in the middle.
+void centreFormulas(QTextDocument *doc);
 /// Keep only what the format allows (for pasted HTML).
 QString cleanPaste(const QString &html);
 /// Keep Arabic words joined where their format changes, by placing invisible joiners at the change.
@@ -43,5 +84,11 @@ QString plain(const QString &text);
 QString plainText(const QString &html);
 /// True when the box holds nothing worth keeping.
 bool isEmpty(const QString &html);
+/// More Arabic than Latin letters.
+bool mostlyArabic(const QString &text);
+
+QString tableHtml(QTextTable *table);
+/// A table from its HTML, after the line the cursor is in. The cursor ends inside it.
+QTextTable *insertTable(QTextCursor &cursor, const QString &html, const Style &style);
 
 } // namespace sn::rich

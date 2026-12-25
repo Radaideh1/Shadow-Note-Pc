@@ -3,6 +3,7 @@
 #include "panes.h"
 #include "pickers.h"
 #include "theme.h"
+#include <QTextTable>
 #include <QApplication>
 #include <QCloseEvent>
 #include <QColorDialog>
@@ -319,8 +320,12 @@ void MainWindow::buildTopBar() {
     l->addWidget(m_bookLabel);
     l->addStretch();
     m_tabs = new QTabBar;
-    for (const char *t : {"Home", "Insert", "Draw", "View"}) m_tabs->addTab(t);
+    for (const char *t : {"Home", "Insert", "Draw", "View", "Table"}) m_tabs->addTab(t);
+    m_tabs->setTabVisible(4, false); // there while the cursor is in a table
     m_tabs->setDrawBase(false);
+    m_tabs->setUsesScrollButtons(false);
+    m_tabs->setElideMode(Qt::ElideNone);
+    m_tabs->setExpanding(false);
     m_tabs->setFocusPolicy(Qt::NoFocus);
     l->addWidget(m_tabs);
     l->addStretch();
@@ -448,6 +453,7 @@ void MainWindow::buildRibbon() {
         m_font->addItem(f.first, f.second);
     connect(m_font, &QComboBox::activated, this, [this, format] { format("font", m_font->currentData()); });
     m_size = combo(64);
+    m_size->setMaxVisibleItems(16);
     for (int s : {10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 40, 48}) m_size->addItem(QString::number(s), s);
     m_size->setCurrentText(QString::number(m_tools.textSize));
     connect(m_size, &QComboBox::activated, this, [this, format] { format("size", m_size->currentData()); });
@@ -476,10 +482,25 @@ void MainWindow::buildRibbon() {
         m_style->addItem(s.first, s.second);
     connect(m_style, &QComboBox::activated, this, [this, format] { format("style", m_style->currentData()); });
     button({}, "todo", {}, "To-do", [format] { format("todo"); });
+    auto *al = button("align", "aleft", {}, "Alignment (Ctrl+L, Ctrl+E, Ctrl+R)", [] {});
+    connect(al, &QToolButton::clicked, this, [this, al, format] {
+        QMenu m(this);
+        const QTextCursor c = view()->textCursorNow();
+        const QString now = c.isNull() ? QString() : c.blockFormat().stringProperty(rich::AlignProp);
+        for (const auto &a : QList<QStringList>{{"aleft", "Left", "left"}, {"acenter", "Centre", "center"}, {"aright", "Right", "right"}}) {
+            QAction *x = m.addAction(Theme::get().icon(a[0]), a[1], this, [format, v = a[2]] { format("align", v); });
+            x->setCheckable(true);
+            x->setChecked(now == a[2]);
+        }
+        m.addAction(Theme::get().icon("auto"), "Follow the writing direction", this, [format] { format("align", QString()); });
+        m.exec(al->mapToGlobal(QPoint(0, al->height())));
+    });
     row->addWidget(separator());
     button({}, "auto", {}, "Direction follows the first letter", [format] { format("dir", "auto"); });
-    button({}, "rtl", {}, "Right to left (Right Ctrl+Shift)", [format] { format("dir", "rtl"); });
-    button({}, "ltr", {}, "Left to right (Left Ctrl+Shift)", [format] { format("dir", "ltr"); });
+    button("rtl", "rtl", {}, "Right to left (Ctrl+Shift at the right of the keyboard)", [format] { format("dir", "rtl"); }, true);
+    button("ltr", "ltr", {}, "Left to right (Ctrl+Shift at the left of the keyboard)", [format] { format("dir", "ltr"); }, true);
+    button("painter", "painter", {}, "Copy the text style, then select where it goes (Ctrl+Alt+C, Ctrl+Alt+V)",
+           [this] { view()->paintStyle(!view()->paintingStyle()); }, true);
     button({}, "clear", {}, "Clear formatting", [format] { format("clear"); });
     button({}, "link", "Copy link", "Copy a link to this line", [this] { view()->copyLineLink(); });
 
@@ -514,10 +535,16 @@ void MainWindow::buildRibbon() {
         d.exec();
     });
     button({}, "date", "Date && time", "Date and time", [this] { view()->insertDateTime(); });
-    button({}, "textbox", "Table", "A table in a new text box", [this] {
-        view()->insertTextBox();
-        view()->formatText("table");
+    auto *table = button({}, "table", "Table", "Insert a table", [] {});
+    connect(table, &QToolButton::clicked, this, [this, table] {
+        QMenu m(this);
+        pick::tableSize(m, [this](int rows, int columns) {
+            view()->insertTable(rows, columns);
+            m_tabs->setCurrentIndex(4);
+        });
+        m.exec(table->mapToGlobal(QPoint(0, table->height())));
     });
+    button({}, "formula", "Equation", "Write an equation (Alt+=)", [this] { view()->editFormula(); });
     row->addWidget(separator());
     button({}, "paste", "Paste link", "Put the copied link on the page", [this] { view()->pasteLink(); });
     button({}, "link", "Copy page link", "Copy a link to this page", [this] { view()->copyPageLink(); });
@@ -689,7 +716,63 @@ void MainWindow::buildRibbon() {
     row->addWidget(separator());
     button({}, "print", "Print / PDF", "Print or save as PDF (Ctrl+P)", [this] { print(); });
 
+    // ---- Table: there only while the cursor is in one
+    page();
+    auto choices = [this, format](QToolButton *at, const QList<QPair<QString, QString>> &list) {
+        connect(at, &QToolButton::clicked, this, [this, at, format, list] {
+            QMenu m(this);
+            for (const auto &x : list) m.addAction(x.second, this, [format, what = x.first] { format(what); });
+            m.exec(at->mapToGlobal(QPoint(0, at->height())));
+        });
+    };
+    choices(button({}, "tselect", "Select", "Select part of the table", [] {}),
+            {{"select-table", "Whole table"}, {"select-row", "Row"}, {"select-column", "Column"}, {"select-cell", "Cell"}});
+    choices(button({}, "tdelete", "Delete", "Delete rows, columns or the table", [] {}),
+            {{"row-", "Delete rows"}, {"col-", "Delete columns"}, {"table-", "Delete the table"}});
+    row->addWidget(separator());
+    button({}, "tabove", "Above", "Insert a row above", [format] { format("row-above"); });
+    button({}, "tbelow", "Below", "Insert a row below (Ctrl+Enter)", [format] { format("row+"); });
+    button({}, "tleft", "Left", "Insert a column on the left", [format] { format("col-left"); });
+    button({}, "tright", "Right", "Insert a column on the right", [format] { format("col+"); });
+    row->addWidget(separator());
+    button("tmerge", "tmerge", "Merge", "Join the selected cells into one", [format] { format("merge"); });
+    button({}, "tsplit", "Split", "Split the cell in two, or a joined one into its parts", [format] { format("split"); });
+    row->addWidget(separator());
+    button("thead", "thead", "Header row", "The first row is a header", [format] { format("head"); }, true);
+    button("tborders", "tborders", "Hide borders", "Hide or show the borders", [format] { format("borders"); }, true);
+    auto *shade = button({}, "shade", "Shading", "Colour the selected cells", [] {});
+    connect(shade, &QToolButton::clicked, this, [this, shade, format] {
+        QMenu m(this);
+        pick::heading(m, "Shading");
+        QString now;
+        const QTextCursor c = view()->textCursorNow();
+        if (QTextTable *t = c.isNull() ? nullptr : c.currentTable())
+            if (const QTextCharFormat f = t->cellAt(c).format(); f.hasProperty(rich::ShadeProp)) now = f.colorProperty(rich::ShadeProp).name(QColor::HexArgb);
+        // see-through, so words stay readable on light and dark pages
+        QList<pick::Choice> tints;
+        for (const pick::Choice &x : pick::named({"#4f8ff7|Blue", "#2fb5b5|Teal", "#3fbf7f|Green", "#e3b341|Yellow", "#f0883e|Orange", "#e5534b|Red",
+                                                  "#ec6cb9|Pink", "#986ee2|Purple", "#8b949e|Grey"}))
+            for (int a : {60, 115}) {
+                QColor q = x.color;
+                q.setAlpha(a);
+                tints << pick::Choice{q.name(QColor::HexArgb), a == 60 ? "Light " + x.name.toLower() : x.name, q};
+            }
+        pick::swatches(m, tints, now, 6, [format](const QString &v) { format("shade", v); });
+        m.addAction(Theme::dot({}), "No shading", this, [format] { format("shade", QString()); });
+        pick::customColor(m, this, QColor(now), [format](const QString &v) { format("shade", v); });
+        m.exec(shade->mapToGlobal(QPoint(0, shade->height())));
+    });
+    row->addWidget(separator());
+    button("tal", "aleft", {}, "Align left (Ctrl+L)", [format] { format("align", "left"); }, true);
+    button("tac", "acenter", {}, "Centre (Ctrl+E)", [format] { format("align", "center"); }, true);
+    button("tar", "aright", {}, "Align right (Ctrl+R)", [format] { format("align", "right"); }, true);
+    row->addWidget(separator());
+    button({}, "tturn", "Direction", "First column on the right, or on the left", [format] { format("turn"); });
+    choices(button({}, "teven", "Columns", "Column widths (or drag the lines between them)", [] {}),
+            {{"even", "All the same width"}, {"fit", "By what is in them"}});
+
     connect(m_tabs, &QTabBar::currentChanged, m_stack, &QStackedWidget::setCurrentIndex);
+    connect(m_tabs, &QTabBar::currentChanged, this, [this](int i) { if (i >= 0 && i != 4) m_tabBefore = i; });
     rebuildPenButtons();
 }
 
@@ -906,6 +989,27 @@ void MainWindow::syncButtons() {
         m_penButtons[i]->setIcon(penIcon(pens[i], held));
     }
     const QTextCursor c = v->textCursorNow();
+    // the Table tab comes and goes with the cursor
+    QTextTable *table = v->inText() && !v->readOnly() && !c.isNull() ? c.currentTable() : nullptr;
+    if (m_tabs->isTabVisible(4) != (table != nullptr)) {
+        const int back = m_tabBefore;
+        if (!table && m_tabs->currentIndex() == 4) m_tabs->setCurrentIndex(back);
+        m_tabs->setTabVisible(4, table != nullptr);
+        m_tabs->updateGeometry();
+    }
+    const QTextBlockFormat bf = c.isNull() ? QTextBlockFormat() : c.blockFormat();
+    const QString align = bf.stringProperty(rich::AlignProp), dir = bf.stringProperty(rich::DirProp);
+    if (table) {
+        check("thead", table->cellAt(0, 0).format().boolProperty(rich::HeadProp));
+        check("tborders", table->format().boolProperty(rich::TablePlainProp));
+        check("tal", align == "left");
+        check("tac", align == "center");
+        check("tar", align == "right");
+        if (QToolButton *b = m_buttons.value("tmerge")) b->setEnabled(c.hasComplexSelection());
+    }
+    check("rtl", dir == "rtl");
+    check("ltr", dir == "ltr");
+    check("painter", v->paintingStyle());
     const QTextCharFormat f = c.isNull() ? QTextCharFormat() : c.charFormat();
     check("bold", !c.isNull() && f.fontWeight() >= QFont::Bold);
     check("italic", f.fontItalic());
@@ -914,6 +1018,8 @@ void MainWindow::syncButtons() {
     if (!c.isNull()) {
         const int px = f.intProperty(QTextFormat::FontPixelSize);
         if (px) m_size->setCurrentIndex(m_size->findData(px));
+        const QString family = f.fontFamilies().toStringList().value(0);
+        m_font->setCurrentIndex(family.isEmpty() ? 0 : m_font->findData(family));
         const int s = m_style->findData(c.blockFormat().stringProperty(rich::TagProp));
         m_style->setCurrentIndex(s < 0 ? 0 : s);
     }

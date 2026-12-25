@@ -4,6 +4,7 @@
 #include <QColorDialog>
 #include <QGridLayout>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
 #include <QToolButton>
@@ -176,5 +177,54 @@ QList<Choice> named(const QStringList &hexAndNames) {
     }
     return out;
 }
+
+class SizeGrid : public QWidget {
+public:
+    SizeGrid(QMenu *m, std::function<void(int, int)> chosen) : m_menu(m), m_chosen(std::move(chosen)) {
+        setMouseTracking(true);
+        setFixedSize(kColumns * kStep + 16, kRows * kStep + 34);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+protected:
+    static constexpr int kColumns = 10, kRows = 8, kStep = 22;
+    void paintEvent(QPaintEvent *) override {
+        const Theme &th = Theme::get();
+        QPainter g(this);
+        g.setRenderHint(QPainter::Antialiasing);
+        QColor fill = th.accent();
+        fill.setAlpha(110);
+        for (int r = 0; r < kRows; ++r)
+            for (int c = 0; c < kColumns; ++c) {
+                const bool in = r < m_rows && c < m_columns;
+                g.setPen(QPen(in ? th.accent() : th.c(th.p().line), 1));
+                g.setBrush(in ? QBrush(fill) : QBrush(Qt::NoBrush));
+                g.drawRoundedRect(QRectF(8 + c * kStep + 0.5, 4 + r * kStep + 0.5, kStep - 4, kStep - 4), 3, 3);
+            }
+        g.setPen(th.c(th.p().ink));
+        g.drawText(QRect(8, kRows * kStep + 6, width() - 16, 24), Qt::AlignCenter,
+                   m_rows ? QString("%1 columns, %2 rows").arg(m_columns).arg(m_rows) : QString("Choose the size"));
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        m_columns = std::clamp((int(e->position().x()) - 8) / kStep + 1, 1, kColumns);
+        m_rows = std::clamp((int(e->position().y()) - 4) / kStep + 1, 1, kRows);
+        update();
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        mouseMoveEvent(e);
+        const int r = m_rows, c = m_columns;
+        const auto chosen = m_chosen;
+        m_menu->close();
+        chosen(r, c);
+    }
+    void leaveEvent(QEvent *) override { m_rows = m_columns = 0; update(); }
+
+private:
+    QMenu *m_menu;
+    std::function<void(int, int)> m_chosen;
+    int m_rows = 0, m_columns = 0;
+};
+
+void tableSize(QMenu &m, std::function<void(int, int)> chosen) { put(m, new SizeGrid(&m, std::move(chosen))); }
 
 } // namespace sn::pick

@@ -53,6 +53,13 @@ Allowed tags: `b strong i em u s strike del code pre a ul ol li p div br h1 h2 h
 mark hr table thead tbody tr td th`. To-do: `<span class="todo" data-on="0|1">`. Page link:
 `<a class="nlink" data-p="pageId" data-b="blockId">`.
 
+Formulas are plain text, `\(LaTeX\)` in a line or `\[LaTeX\]` on a line of its own; apps that do not draw them show the LaTeX.
+Several spaces in a row, and spaces at the ends of a line, are written with `&nbsp;`.
+
+Tables are `<table dir="rtl">` (first column at the right) or without `dir`, with `<th>` for header cells. The web version keeps
+only `data-id`, `dir`, `colspan` and colours, so what it would drop is written in `data-id` as well: `x-nb` on a table hides its
+borders; on a cell `x-` is followed by `ac`/`al`/`ar` (alignment), `rN` (rowspan) and `wN` (width in percent), joined by `-`.
+
 ## Files
 Binary files (PDFs) have `{id, name, type, size}` and their bytes. A doc refers to them by `id`.
 

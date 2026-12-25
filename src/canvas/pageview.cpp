@@ -1,6 +1,9 @@
 // Building the page, its data, undo and the things you insert. Pointer input is in pageinput.cpp.
 #include "pageview.h"
 #include "core/parallel.h"
+#include "markdown.h"
+#include "tables.h"
+#include "ui/equation.h"
 #include "ui/pickers.h"
 #include "ui/theme.h"
 #include <QAbstractTextDocumentLayout>
@@ -20,6 +23,7 @@
 #include <QMenu>
 #include <QMimeData>
 #include <QPainter>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QStyleOptionGraphicsItem>
 #include <QTextDocumentFragment>
@@ -239,20 +243,39 @@ void TextBox::focusOutEvent(QFocusEvent *e) {
         view->commitTexts();
         view->m_textUndoPending = false;
         view->viewport()->update();
+        emit view->stateChanged();
     }
 }
+
+static const QString kTextMime = "application/x-shadownote-text";
 
 /// The selected text, without the invisible joiners.
 static void toClipboard(QTextCursor c, bool cut) {
     if (!c.hasSelection()) return;
     auto *md = new QMimeData;
-    md->setText(rich::plain(c.selection().toPlainText()));
-    md->setHtml(rich::plain(c.selection().toHtml()));
+    const QString html = rich::selected(c);
+    md->setText(rich::selectedText(c));
+    md->setHtml(rich::forClipboard(html));
+    md->setData(kTextMime, html.toUtf8()); // for our own pages: nothing is lost on the way
     QApplication::clipboard()->setMimeData(md);
     if (cut) c.removeSelectedText();
 }
 
+void PageView::copyText(bool cut) {
+    if (m_lastBox && m_lastBox->view) toClipboard(m_lastBox->textCursor(), cut && !m_readOnly);
+}
+
 static bool joinerAt(const QTextDocument *doc, int pos) { return pos >= 0 && doc->characterAt(pos) == QChar(0x200D); }
+
+bool TextBox::sceneEvent(QEvent *e) {
+    // Qt would write a tab character before we are asked
+    if (e->type() == QEvent::KeyPress)
+        if (auto *k = static_cast<QKeyEvent *>(e); k->key() == Qt::Key_Tab || k->key() == Qt::Key_Backtab) {
+            keyPressEvent(k);
+            return true;
+        }
+    return QGraphicsTextItem::sceneEvent(e);
+}
 
 void TextBox::keyPressEvent(QKeyEvent *e) {
     if (!view) return;
@@ -269,57 +292,149 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
         setTextCursor(c);
     }
     if (e->key() == Qt::Key_Left || e->key() == Qt::Key_Right) {
+        if (e->modifiers() == Qt::NoModifier && tbl::arrow(c, e->key() == Qt::Key_Right)) {
+            setTextCursor(c);
+            emit view->stateChanged();
+            return;
+        }
         for (int i = 0; i < 4; ++i) {
             const int was = textCursor().position();
             QGraphicsTextItem::keyPressEvent(e);
             const int now = textCursor().position();
             if (now == was || !joinerAt(document(), now > was ? now - 1 : now)) break;
         }
+        emit view->stateChanged();
         return;
     }
+    const Qt::KeyboardModifiers mods = e->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier);
+    const bool ctrl = mods == Qt::ControlModifier, ctrlAlt = mods == (Qt::ControlModifier | Qt::AltModifier),
+               ctrlShift = mods == (Qt::ControlModifier | Qt::ShiftModifier);
+    const int key = e->key();
+    if (ctrlAlt && key == Qt::Key_C) { view->formatText("copystyle"); return; }
+    if (ctrlAlt && key == Qt::Key_V) { view->formatText("pastestyle"); return; }
+    if (ctrlAlt && key >= Qt::Key_1 && key <= Qt::Key_3) { view->formatText("style", QString("h%1").arg(key - Qt::Key_0)); return; }
+    if (ctrlAlt && key == Qt::Key_0) { view->formatText("style", "div"); return; }
+    if (ctrlShift && key == Qt::Key_V) { view->paste(true); return; }
     if (e->matches(QKeySequence::Paste)) { view->paste(); return; }
-    const bool redoKey = e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)
-        || (e->key() == Qt::Key_Z && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier));
+    const bool redoKey = e->matches(QKeySequence::Redo) || (key == Qt::Key_Y && ctrl) || (key == Qt::Key_Z && ctrlShift);
     if (redoKey && document()->isRedoAvailable()) { document()->redo(); return; }
     if (!redoKey && e->matches(QKeySequence::Undo) && document()->isUndoAvailable()) { document()->undo(); return; }
-    if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_B) { view->formatText("bold"); return; }
-    if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_I) { view->formatText("italic"); return; }
-    if (e->modifiers() == Qt::ControlModifier && e->key() == Qt::Key_U) { view->formatText("underline"); return; }
-    if (e->key() == Qt::Key_Tab) {
-        if (QTextTable *t = c.currentTable()) {
-            if (!c.movePosition(QTextCursor::NextCell)) {
-                t->appendRows(1);
-                c = t->cellAt(t->rows() - 1, 0).firstCursorPosition();
-            }
+    static const QHash<int, QPair<QString, QString>> quick{
+        {Qt::Key_B, {"bold", {}}}, {Qt::Key_I, {"italic", {}}}, {Qt::Key_U, {"underline", {}}}, {Qt::Key_Period, {"bullets", {}}},
+        {Qt::Key_Slash, {"numbers", {}}}, {Qt::Key_1, {"todo", {}}}, {Qt::Key_L, {"align", "left"}}, {Qt::Key_E, {"align", "center"}},
+        {Qt::Key_R, {"align", "right"}}};
+    if (const auto q = quick.constFind(key); ctrl && q != quick.constEnd()) { view->formatText(q->first, q->second); return; }
+    if (ctrlShift && (key == Qt::Key_Greater || key == Qt::Key_Period)) { view->formatText("grow", 1); return; }
+    if (ctrlShift && (key == Qt::Key_Less || key == Qt::Key_Comma)) { view->formatText("grow", -1); return; }
+    if (ctrlShift && key == Qt::Key_H) { view->formatText("highlight", "#fff3a3"); return; }
+    if ((e->modifiers() & Qt::AltModifier) && !(e->modifiers() & Qt::ControlModifier) && (key == Qt::Key_Equal || key == Qt::Key_Plus)) {
+        view->editFormula();
+        return;
+    }
+    if (key == Qt::Key_Tab || key == Qt::Key_Backtab) {
+        const int by = key == Qt::Key_Tab && !(mods & Qt::ShiftModifier) ? 1 : -1;
+        if (c.currentTable()) {
+            tbl::step(c, by, view->textStyle());
             setTextCursor(c);
+            emit view->stateChanged();
         } else {
-            view->formatText("indent");
+            view->formatText(by > 0 ? "indent" : "outdent");
         }
         return;
     }
-    if (e->key() == Qt::Key_Backtab) { view->formatText("outdent"); return; }
-    if (e->key() == Qt::Key_Escape) { clearFocus(); return; }
-    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) {
-        if (e->modifiers() & Qt::ShiftModifier) {
-            c.insertText(QString(QChar::LineSeparator));
+    if (key == Qt::Key_Escape) { clearFocus(); return; }
+    if (key == Qt::Key_Return || key == Qt::Key_Enter) {
+        if (ctrl && c.currentTable()) { view->formatText("row+"); return; } // as in OneNote
+        if (c.hasSelection()) c.removeSelectedText();
+        if (mods & Qt::ShiftModifier) {
+            c.insertText(QString(QChar::LineSeparator), rich::typing(c.charFormat()));
+            setTextCursor(c);
             return;
         }
         // Enter on an empty list item leaves the list
-        if (c.currentList() && c.block().text().isEmpty()) { view->formatText("outdent"); return; }
+        if (c.currentList() && c.block().text().isEmpty()) { setTextCursor(c); view->formatText("outdent"); return; }
+        linkBehind(c);
         QTextBlockFormat bf = c.blockFormat();
-        QTextCharFormat cf = c.charFormat();
+        QTextCharFormat cf = rich::typing(c.charFormat());
         const QString tag = bf.stringProperty(rich::TagProp);
         bf.clearProperty(rich::IdProp);
-        for (int p : {int(rich::CodeProp), int(rich::MarkProp), int(rich::TodoProp), int(rich::LinkPProp), int(rich::LinkBProp)})
-            cf.clearProperty(p);
-        const bool wasTodo = c.block().text().startsWith(QChar(0x2610)) || c.block().text().startsWith(QChar(0x2611));
+        if (!bf.hasProperty(rich::AlignProp) && bf.alignment() == Qt::AlignHCenter) bf.setAlignment(Qt::AlignLeft); // after a formula
+        for (int p : {int(rich::CodeProp), int(rich::MarkProp)}) cf.clearProperty(p);
+        if (cf.isAnchor()) { cf = QTextCharFormat(); cf.setProperty(QTextFormat::FontPixelSize, view->textStyle().size); }
+        const QString text = c.block().text();
+        const bool wasTodo = text.startsWith(QChar(0x2610)) || text.startsWith(QChar(0x2611));
+        if (wasTodo && text.mid(1).trimmed().isEmpty()) { setTextCursor(c); view->formatText("todo"); return; } // an empty one ends the list
         c.insertBlock(bf, cf);
         if (tag == "h1" || tag == "h2" || tag == "h3") rich::setBlockTag(c, "div", view->textStyle());
         setTextCursor(c);
         if (wasTodo) view->formatText("todo");
         return;
     }
+    // Backspace before the first letter takes the bullet away first
+    if (key == Qt::Key_Backspace && !c.hasSelection() && c.atBlockStart() && c.currentList()) { view->formatText("outdent"); return; }
+    // what is typed after a formula, a link or a box is plain again
+    const bool writes = !e->text().isEmpty() && e->text().at(0).isPrint() && !(ctrl || ctrlAlt || ctrlShift);
+    if (writes && !c.hasSelection()) {
+        const QTextCharFormat now = c.charFormat(), plain = rich::typing(now);
+        if (plain != now) { c.setCharFormat(plain); setTextCursor(c); }
+        if (e->text() == " " && autoFormat()) return;
+    }
     QGraphicsTextItem::keyPressEvent(e);
+    if (writes && (e->text() == ")" || e->text() == "]" || e->text() == "$")) formulaBehind();
+    // the ribbon follows the cursor
+    if (view && (key >= Qt::Key_Home && key <= Qt::Key_PageDown)) emit view->stateChanged();
+}
+
+/// Text that says how the line should look: "- ", "1. ", "[] ", "# ". True when it was taken as such.
+bool TextBox::autoFormat() {
+    QTextCursor c = textCursor();
+    linkBehind(c);
+    const QString before = c.block().text().left(c.positionInBlock());
+    if (before.size() > 3 || before.isEmpty() || c.blockFormat().stringProperty(rich::TagProp) == "pre") return false;
+    static const QHash<QString, QPair<QString, QString>> kinds{
+        {"-", {"bullets", {}}}, {"*", {"bullets", {}}}, {"1.", {"numbers", {}}}, {"1)", {"numbers", {}}}, {"[]", {"todo", {}}}, {"[ ]", {"todo", {}}},
+        {"#", {"style", "h1"}}, {"##", {"style", "h2"}}, {"###", {"style", "h3"}}};
+    const auto k = kinds.constFind(before);
+    if (k == kinds.constEnd() || c.currentList()) return false;
+    c.movePosition(QTextCursor::StartOfBlock, QTextCursor::KeepAnchor);
+    c.removeSelectedText();
+    setTextCursor(c);
+    view->formatText(k->first, k->second);
+    return true;
+}
+
+/// A web address just finished becomes a link.
+void TextBox::linkBehind(QTextCursor c) {
+    static const QRegularExpression url(R"((?:^|\s)(https?://[^\s<>"]+[^\s<>".,;:!?)\]'])$)");
+    const auto m = url.match(c.block().text().left(c.positionInBlock()));
+    if (!m.hasMatch()) return;
+    c.setPosition(c.position() - int(m.capturedLength(1)), QTextCursor::KeepAnchor);
+    if (c.charFormat().isAnchor()) return;
+    QTextCharFormat f;
+    f.setAnchor(true);
+    f.setAnchorHref(m.captured(1));
+    f.setFontUnderline(true);
+    f.setForeground(view->textStyle().accent);
+    const QTextCharFormat plain = c.charFormat();
+    c.mergeCharFormat(f);
+    c.setPosition(c.selectionEnd());
+    c.setCharFormat(plain);
+    setTextCursor(c);
+}
+
+/// LaTeX typed or finished by hand, \( … \), \[ … \] or $ … $, turns into the formula.
+void TextBox::formulaBehind() {
+    static const QRegularExpression re(R"((?:\\\((.+)\\\)|\\\[(.+)\\\]|\$([^$]*[\\^_][^$]*)\$)$)");
+    QTextCursor c = textCursor();
+    if (c.blockFormat().stringProperty(rich::TagProp) == "pre" || c.charFormat().boolProperty(rich::CodeProp)) return;
+    const auto m = re.match(c.block().text().left(c.positionInBlock()));
+    if (!m.hasMatch()) return;
+    c.beginEditBlock();
+    c.setPosition(c.position() - int(m.capturedLength()), QTextCursor::KeepAnchor);
+    c.removeSelectedText();
+    rich::insertFormula(c, m.captured(1) + m.captured(2) + m.captured(3), !m.captured(2).isEmpty(), view->textStyle());
+    c.endEditBlock();
+    setTextCursor(c);
 }
 
 // ---------------------------------------------------------------- the view
@@ -633,7 +748,10 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     auto *t = new TextBox(id);
     t->setZValue(6);
     t->setDefaultTextColor(inkColor());
-    rich::load(t->document(), b.value("html").toString(), textStyle());
+    // written before it is shown: a document on show is laid out again at every step
+    auto *doc = new QTextDocument(t);
+    rich::load(doc, b.value("html").toString(), textStyle());
+    t->setDocument(doc);
     t->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
     t->setPos(b.value("x").toDouble(), b.value("y").toDouble());
     m_scene.addItem(t);
@@ -863,44 +981,174 @@ QPointF PageView::viewSpot() const {
 
 QTextCursor PageView::textCursorNow() const { return m_lastBox && m_lastBox->view ? m_lastBox->textCursor() : QTextCursor(); }
 
+/// Without a selection a command is for the word the cursor stands in.
+static void takeWord(QTextCursor &c) {
+    if (c.hasSelection()) return;
+    const QTextDocument *doc = c.document();
+    auto part = [&](int pos) {
+        const QChar ch = doc->characterAt(pos);
+        return ch.isLetterOrNumber() || ch.isMark() || ch == '_' || ch.unicode() == 0x200D;
+    };
+    int from = c.position(), to = from;
+    if (from == 0 || !part(from - 1) || !part(from)) return;
+    while (from > 0 && part(from - 1)) --from;
+    while (part(to)) ++to;
+    c.setPosition(from);
+    c.setPosition(to, QTextCursor::KeepAnchor);
+}
+
+/// Whether everything selected already has it; the command then takes it off.
+static bool allHave(const QTextCursor &c, const std::function<bool(const QTextCharFormat &)> &has) {
+    if (!c.hasSelection()) return has(c.charFormat());
+    bool any = false;
+    for (const auto &[from, to] : rich::ranges(c))
+        for (QTextBlock b = c.document()->findBlock(from); b.isValid() && b.position() <= to; b = b.next())
+            for (auto it = b.begin(); !it.atEnd(); ++it) {
+                const QTextFragment fr = it.fragment();
+                if (fr.position() >= to || fr.position() + fr.length() <= from) continue;
+                if (!has(fr.charFormat())) return false;
+                any = true;
+            }
+    return any;
+}
+
+/// A line out of its list, a plain line again.
+static void leaveList(const QTextBlock &b) {
+    if (b.textList()) b.textList()->remove(b);
+    QTextBlockFormat bf = b.blockFormat();
+    bf.setIndent(0);
+    if (const QString tag = bf.stringProperty(rich::TagProp); tag.isEmpty() || tag == "li") bf.setProperty(rich::TagProp, "div");
+    QTextCursor(b).setBlockFormat(bf);
+}
+
+/// The style picked up by the format painter, for every page.
+struct HeldStyle { bool held = false; QTextCharFormat text; QString tag, align; };
+static HeldStyle &heldStyle() { static HeldStyle h; return h; }
+
 void PageView::formatText(const QString &what, const QVariant &value) {
     TextBox *t = m_lastBox;
     if (!t || !t->view || m_readOnly) { emit toast("Click inside a text box first"); return; }
     t->setFocus();
     QTextCursor c = t->textCursor();
     const rich::Style st = textStyle();
-    auto merge = [&](const QTextCharFormat &f) {
-        c.mergeCharFormat(f);
-        t->setTextCursor(c);
+    // a word is changed, but the cursor stays where it was in it
+    auto change = [&](const std::function<void(QTextCharFormat &)> &fn) {
+        QTextCursor on = c;
+        takeWord(on);
+        const bool word = on.hasSelection() && !c.hasSelection();
+        rich::reformat(on, fn);
+        t->setTextCursor(word ? c : on);
     };
-    QTextCharFormat f;
-    if (what == "bold") { f.setFontWeight(c.charFormat().fontWeight() >= QFont::Bold ? QFont::Normal : QFont::Bold); merge(f); }
-    else if (what == "italic") { f.setFontItalic(!c.charFormat().fontItalic()); merge(f); }
-    else if (what == "underline") { f.setFontUnderline(!c.charFormat().fontUnderline()); merge(f); }
-    else if (what == "strike") { f.setFontStrikeOut(!c.charFormat().fontStrikeOut()); merge(f); }
-    else if (what == "font") { f.setFontFamilies({value.toString()}); merge(f); }
-    else if (what == "size") { f.setProperty(QTextFormat::FontPixelSize, value.toInt()); merge(f); }
-    else if (what == "color") {
+    auto toggle = [&](const std::function<bool(const QTextCharFormat &)> &has, const std::function<void(QTextCharFormat &, bool)> &set) {
+        QTextCursor on = c;
+        takeWord(on);
+        const bool all = allHave(on, has);
+        change([&](QTextCharFormat &f) { set(f, !all); });
+    };
+    if (what == "bold")
+        toggle([](const QTextCharFormat &f) { return f.fontWeight() >= QFont::Bold; }, [](QTextCharFormat &f, bool on) { f.setFontWeight(on ? QFont::Bold : QFont::Normal); });
+    else if (what == "italic")
+        toggle([](const QTextCharFormat &f) { return f.fontItalic(); }, [](QTextCharFormat &f, bool on) { f.setFontItalic(on); });
+    else if (what == "underline")
+        toggle([](const QTextCharFormat &f) { return f.fontUnderline(); }, [](QTextCharFormat &f, bool on) { f.setFontUnderline(on); });
+    else if (what == "strike")
+        toggle([](const QTextCharFormat &f) { return f.fontStrikeOut(); }, [](QTextCharFormat &f, bool on) { f.setFontStrikeOut(on); });
+    else if (what == "sub" || what == "sup") {
+        const auto want = what == "sub" ? QTextCharFormat::AlignSubScript : QTextCharFormat::AlignSuperScript;
+        toggle([want](const QTextCharFormat &f) { return f.verticalAlignment() == want; },
+               [want](QTextCharFormat &f, bool on) { f.setVerticalAlignment(on ? want : QTextCharFormat::AlignNormal); });
+    } else if (what == "font") change([&](QTextCharFormat &f) { f.setFontFamilies({value.toString()}); });
+    else if (what == "size") change([&](QTextCharFormat &f) { f.setProperty(QTextFormat::FontPixelSize, std::clamp(value.toInt(), 6, 200)); });
+    else if (what == "grow") {
+        static const QList<int> steps{8, 9, 10, 11, 12, 14, 16, 18, 20, 22, 24, 28, 32, 36, 40, 48, 60, 72, 96};
+        change([&](QTextCharFormat &f) {
+            const int px = f.intProperty(QTextFormat::FontPixelSize) ? f.intProperty(QTextFormat::FontPixelSize) : st.size;
+            int to = px;
+            if (value.toInt() > 0) { for (int s : steps) if (s > px) { to = s; break; } }
+            else for (int s : steps) if (s < px) to = s;
+            f.setProperty(QTextFormat::FontPixelSize, to);
+        });
+    } else if (what == "color") {
         const QColor col(value.toString());
-        f.setForeground(col.isValid() ? col : inkColor());
-        merge(f);
+        change([&](QTextCharFormat &f) {
+            if (f.boolProperty(rich::AutoInkProp) && !col.isValid()) return;
+            f.clearProperty(rich::AutoInkProp);
+            // the page's own ink is no colour of its own: it follows the theme
+            if (col.isValid()) f.setForeground(col);
+            else f.clearForeground();
+        });
     } else if (what == "highlight") {
-        const QColor col(value.toString());
-        f.setBackground(col.isValid() ? QBrush(col) : QBrush(Qt::NoBrush));
-        if (col.isValid()) f.setForeground(QColor("#1d1d1f"));
-        merge(f);
+        const QColor col(value.toString()), dark("#1d1d1f");
+        change([&](QTextCharFormat &f) {
+            f.clearProperty(rich::MarkProp);
+            if (col.isValid()) {
+                f.setBackground(col);
+                f.setForeground(dark);
+                f.clearProperty(rich::AutoInkProp);
+            } else {
+                f.clearBackground();
+                if (f.foreground().color() == dark) f.clearForeground(); // it was darkened for the highlight
+            }
+        });
     } else if (what == "dir") {
         rich::setDirection(c, value.toString());
+        if (QTextTable *tb = c.currentTable()) tbl::dress(tb, st);
+    } else if (what == "align") {
+        rich::setAlign(c, value.toString());
+        if (value.toString().isEmpty()) rich::centreFormulas(t->document());
+        if (QTextTable *tb = c.currentTable()) tbl::dress(tb, st);
+    } else if (what == "copystyle") {
+        // of the first letter selected, or the one behind the cursor
+        QTextCursor at = c;
+        if (c.hasSelection()) { at.setPosition(c.selectionStart()); at.movePosition(QTextCursor::NextCharacter); }
+        else if (c.atBlockStart() && !c.atBlockEnd()) at.movePosition(QTextCursor::NextCharacter);
+        HeldStyle &h = heldStyle();
+        h.text = rich::typing(at.charFormat());
+        h.text.clearProperty(QTextFormat::IsAnchor);
+        h.text.clearProperty(QTextFormat::AnchorHref);
+        if (at.charFormat().isAnchor()) { h.text.clearForeground(); h.text.clearProperty(QTextFormat::TextUnderlineStyle); h.text.clearProperty(QTextFormat::FontUnderline); }
+        h.tag = at.blockFormat().stringProperty(rich::TagProp);
+        h.align = at.blockFormat().stringProperty(rich::AlignProp);
+        h.held = true;
+        emit toast("Text style copied");
+        return;
+    } else if (what == "pastestyle") {
+        const HeldStyle &h = heldStyle();
+        if (!h.held) { emit toast("Copy a text style first (Ctrl+Alt+C)"); return; }
+        c.beginEditBlock();
+        // whole lines take the kind of line too: a heading makes headings
+        const auto lines = rich::blocks(c);
+        const bool whole = c.hasSelection() ? c.selectionStart() <= lines.first().position()
+                                                  && c.selectionEnd() >= lines.last().position() + lines.last().length() - 1
+                                            : false;
+        const bool heading = h.tag == "h1" || h.tag == "h2" || h.tag == "h3" || h.tag == "pre" || h.tag == "blockquote";
+        const QString now = c.blockFormat().stringProperty(rich::TagProp);
+        if (whole && (heading || now.startsWith('h') || now == "pre" || now == "blockquote")) rich::setBlockTag(c, heading ? h.tag : "div", st);
+        if (whole && !h.align.isEmpty()) rich::setAlign(c, h.align);
+        change([&](QTextCharFormat &f) {
+            if (f.hasProperty(rich::TodoProp) || f.hasProperty(rich::LinkPProp)) return;
+            QTextCharFormat n = h.text;
+            if (f.isAnchor()) { n.setAnchor(true); n.setAnchorHref(f.anchorHref()); n.setForeground(f.foreground()); n.setFontUnderline(true); }
+            for (int p : {int(QTextFormat::ObjectType), int(rich::TexProp), int(rich::TexLineProp), int(rich::TexInkProp)})
+                if (f.hasProperty(p)) n.setProperty(p, f.property(p));
+            // a heading's own colour, given to words that are no heading, is a colour like any other
+            if (!whole && n.boolProperty(rich::AutoInkProp)) n.clearProperty(rich::AutoInkProp);
+            if (!whole && n.fontWeight() == QFont::DemiBold) n.setFontWeight(QFont::Bold);
+            f = n;
+        });
+        c.endEditBlock();
     } else if (what == "style") {
         rich::setBlockTag(c, value.toString(), st);
     } else if (what == "bullets" || what == "numbers") {
         const auto style = what == "bullets" ? QTextListFormat::ListDisc : QTextListFormat::ListDecimal;
-        if (QTextList *l = c.currentList(); l && (l->format().style() == QTextListFormat::ListDecimal) == (what == "numbers")) {
-            l->remove(c.block());
-            QTextBlockFormat bf = c.blockFormat();
-            bf.setIndent(0);
-            bf.setProperty(rich::TagProp, "div");
-            c.setBlockFormat(bf);
+        const auto lines = rich::blocks(c);
+        const bool all = std::all_of(lines.begin(), lines.end(), [&](const QTextBlock &b) {
+            return b.textList() && (b.textList()->format().style() == QTextListFormat::ListDecimal) == (what == "numbers");
+        });
+        if (all) {
+            c.beginEditBlock();
+            for (const QTextBlock &b : lines) leaveList(b);
+            c.endEditBlock();
         } else {
             QTextListFormat lf;
             lf.setStyle(style);
@@ -913,16 +1161,22 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             QTextListFormat lf = l->format();
             const int level = lf.indent() + d;
             if (level < 1) {
-                l->remove(c.block());
-                QTextBlockFormat bf = c.blockFormat();
-                bf.setIndent(0);
-                c.setBlockFormat(bf);
+                c.beginEditBlock();
+                for (const QTextBlock &b : rich::blocks(c)) leaveList(b);
+                c.endEditBlock();
             } else {
                 lf.setIndent(std::min(level, 6));
                 c.createList(lf);
             }
         } else if (d > 0) {
-            c.insertText("    ");
+            c.insertText("    ", rich::typing(c.charFormat()));
+        } else { // up to four spaces in front go
+            QTextCursor e(c.block());
+            const QString text = c.block().text();
+            int n = 0;
+            while (n < 4 && n < text.size() && text[n] == ' ') ++n;
+            e.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor, n);
+            if (n) e.removeSelectedText();
         }
     } else if (what == "todo") {
         QTextCursor line(c.block());
@@ -932,7 +1186,7 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             line.movePosition(QTextCursor::Right, QTextCursor::KeepAnchor, text.size() > 1 && text[1] == ' ' ? 2 : 1);
             line.removeSelectedText();
         } else {
-            QTextCharFormat plain = line.charFormat();
+            QTextCharFormat plain = rich::typing(line.charFormat());
             QTextCharFormat box = plain;
             box.setProperty(rich::TodoProp, 0);
             box.setForeground(st.mute);
@@ -940,35 +1194,53 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             box.setProperty(QTextFormat::FontPixelSize, st.size);
             const bool atStart = c.positionInBlock() == 0;
             line.insertText(QString(QChar(0x2610)), box);
-            plain.setForeground(st.ink);
-            plain.setFontFamilies({t->document()->defaultFont().family()});
-            plain.setProperty(QTextFormat::FontPixelSize, st.size);
             line.insertText(" ", plain);
             if (atStart) { c.setPosition(line.position()); t->setTextCursor(c); }
         }
     } else if (what == "clear") {
-        if (!c.hasSelection()) c.select(QTextCursor::BlockUnderCursor);
-        f.setProperty(QTextFormat::FontPixelSize, st.size);
-        f.setForeground(st.ink);
-        f.setFontFamilies({t->document()->defaultFont().family()});
-        c.setCharFormat(f);
-    } else if (what == "table") {
-        QTextTableFormat tf;
-        tf.setBorder(1);
-        tf.setBorderCollapse(true);
-        tf.setCellPadding(4);
-        tf.setBorderBrush(st.mute);
-        tf.setWidth(QTextLength(QTextLength::PercentageLength, 100));
-        c.insertTable(3, 3, tf);
+        if (!c.hasSelection()) {
+            c.movePosition(QTextCursor::StartOfBlock);
+            c.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
+        }
+        c.beginEditBlock();
+        const auto lines = rich::blocks(c);
+        if (c.selectionStart() <= lines.first().position() && c.selectionEnd() >= lines.last().position() + lines.last().length() - 1) {
+            bool plain = true;
+            for (const QTextBlock &b : lines) plain &= b.blockFormat().stringProperty(rich::TagProp) == "div" || b.textList();
+            if (!plain) rich::setBlockTag(c, "div", st);
+            rich::setAlign(c, {});
+        }
+        rich::reformat(c, [&](QTextCharFormat &f) {
+            if (f.hasProperty(rich::TodoProp) || f.hasProperty(rich::LinkPProp)) return;
+            QTextCharFormat n;
+            n.setProperty(QTextFormat::FontPixelSize, st.size);
+            for (int p : {int(QTextFormat::ObjectType), int(rich::TexProp), int(rich::TexLineProp), int(rich::TexInkProp)})
+                if (f.hasProperty(p)) n.setProperty(p, f.property(p));
+            if (f.boolProperty(rich::AutoInkProp)) { n.setForeground(f.foreground()); n.setFontWeight(f.fontWeight()); n.setProperty(rich::AutoInkProp, true); }
+            f = n;
+        });
+        rich::centreFormulas(t->document());
+        if (QTextTable *tb = c.currentTable()) tbl::dress(tb, st);
+        c.endEditBlock();
         t->setTextCursor(c);
-    } else if (what == "row+" || what == "col+" || what == "row-" || what == "col-") {
-        QTextTable *tb = c.currentTable();
-        if (!tb) { emit toast("Put the cursor in a table first"); return; }
-        const QTextTableCell cell = tb->cellAt(c);
-        if (what == "row+") tb->insertRows(cell.row() + 1, 1);
-        else if (what == "col+") tb->insertColumns(cell.column() + 1, 1);
-        else if (what == "row-") tb->removeRows(cell.row(), 1);
-        else tb->removeColumns(cell.column(), 1);
+    } else if (what == "table") {
+        const QSize size = value.toSize().isValid() && !value.toSize().isEmpty() ? value.toSize() : QSize(3, 3);
+        const QString dir = c.blockFormat().stringProperty(rich::DirProp);
+        const bool right = dir == "rtl" || (dir != "ltr" && (c.block().text().isEmpty() ? rich::mostlyArabic(t->toPlainText()) : c.block().textDirection() == Qt::RightToLeft));
+        c.beginEditBlock();
+        c.movePosition(QTextCursor::EndOfBlock);
+        QTextTable *tb = tbl::create(c, size.height(), size.width(), right, st);
+        c.endEditBlock();
+        t->setTextCursor(tb->cellAt(0, right ? tb->columns() - 1 : 0).firstCursorPosition());
+        widenFor(t);
+    } else { // the Table tab
+        if (!c.currentTable()) { emit toast("Put the cursor in a table first"); return; }
+        if (!tbl::edit(c, what, value.toString(), st)) {
+            emit toast(what == "merge" ? "Select the cells to join first: drag across them" : "That is not possible here");
+            return;
+        }
+        t->setTextCursor(c);
+        widenFor(t);
     }
     emit stateChanged();
 }
@@ -994,7 +1266,82 @@ void PageView::insertHtml(const QString &html, QPointF at, double width) {
     markDirty();
 }
 
+void PageView::paintStyle(bool on) {
+    if (on) {
+        if (!inText()) { emit toast("Put the cursor in the text whose style you want"); emit stateChanged(); return; }
+        formatText("copystyle");
+    }
+    m_painting = on;
+    emit stateChanged();
+}
+
 void PageView::insertTextBox() { insertHtml({}, newSpot()); }
+
+/// A table of many columns gets a box it can be read in.
+void PageView::widenFor(TextBox *t) {
+    const int i = blockIndex(t->id()), columns = tbl::widest(t->document());
+    const double want = std::min(1100.0, columns * 95.0);
+    if (i < 0 || t->textWidth() >= want) return;
+    m_data.blocks[i].insert("w", std::round(want));
+    t->setTextWidth(want);
+    markDirty();
+    viewport()->update();
+}
+
+void PageView::insertTable(int rows, int columns) {
+    if (m_id.isEmpty() || m_readOnly) return;
+    // where the cursor is; on empty paper, in a box of its own
+    if (!(m_lastBox && m_lastBox->view && m_lastBox->hasFocus())) insertHtml({}, newSpot(), std::max(420.0, columns * 105.0));
+    formatText("table", QSize(columns, rows));
+}
+
+/// The formula at the cursor (the selected one, or the one just before or after it).
+static QTextCursor formulaAt(const QTextCursor &c) {
+    for (int at : {c.selectionStart(), c.position() - 1}) {
+        if (at < 0) continue;
+        QTextCursor f(c.document());
+        f.setPosition(at);
+        if (!f.movePosition(QTextCursor::NextCharacter, QTextCursor::KeepAnchor)) continue;
+        if (f.charFormat().objectType() == rich::MathObject) return f;
+    }
+    return {};
+}
+
+bool PageView::onFormula() const {
+    const QTextCursor c = textCursorNow();
+    return !c.isNull() && !formulaAt(c).isNull();
+}
+
+void PageView::editFormula() {
+    if (m_id.isEmpty() || m_readOnly) return;
+    QPointer<TextBox> t = m_lastBox && m_lastBox->view && m_lastBox->hasFocus() ? m_lastBox.data() : nullptr;
+    const QPointF spot = newSpot();
+    QTextCursor on = t ? formulaAt(t->textCursor()) : QTextCursor();
+    QString tex = on.isNull() ? QString() : on.charFormat().stringProperty(rich::TexProp);
+    bool own = !on.isNull() && on.charFormat().boolProperty(rich::TexLineProp);
+    if (on.isNull() && !t) own = true;
+    if (!askFormula(this, &tex, &own) || tex.trimmed().isEmpty()) return;
+    if (!t) { // a box of its own
+        const QString in = tex.trimmed().toHtmlEscaped();
+        insertHtml(own ? "<div dir=\"ltr\">\\[" + in + "\\]</div>" : "<div dir=\"auto\">\\(" + in + "\\)</div>", spot, 460);
+        emit stateChanged();
+        return;
+    }
+    if (!t->view) return; // its page was closed meanwhile
+    t->setFocus();
+    QTextCursor c = on.isNull() ? t->textCursor() : on;
+    c.beginEditBlock();
+    if (c.hasSelection()) c.removeSelectedText();
+    if (own && on.isNull() && !c.block().text().trimmed().isEmpty() && !c.currentList()) {
+        QTextBlockFormat bf = c.blockFormat();
+        bf.clearProperty(rich::IdProp);
+        c.insertBlock(bf, rich::typing(c.charFormat()));
+    }
+    rich::insertFormula(c, tex, own, textStyle());
+    c.endEditBlock();
+    t->setTextCursor(c);
+    emit stateChanged();
+}
 
 /// The first key after a click on empty paper makes the text box there.
 bool PageView::startTyping(QKeyEvent *e) {
@@ -1008,8 +1355,11 @@ bool PageView::startTyping(QKeyEvent *e) {
     }
     if (e->text().isEmpty() || !e->text().at(0).isPrint()) return false;
     const QPointF at = *m_caret;
+    const QString dir = std::exchange(m_nextDir, {});
     m_caret.reset();
-    insertHtml({}, at, 460);
+    // written from the right, the words begin at the caret and go to its left
+    insertHtml({}, dir == "rtl" ? QPointF(std::max(0.0, at.x() - 460), at.y()) : at, 460);
+    if (!dir.isEmpty()) formatText("dir", dir);
     QGraphicsView::keyPressEvent(e); // the box has the focus now and takes the letter
     return true;
 }
@@ -1178,7 +1528,7 @@ void PageView::pasteLink() {
     insertHtml(html, newSpot(), 260);
 }
 
-void PageView::paste() {
+void PageView::paste(bool plain) {
     if (m_id.isEmpty() || m_readOnly) return;
     const QMimeData *m = QApplication::clipboard()->mimeData();
     if (!m) return;
@@ -1224,25 +1574,43 @@ void PageView::paste() {
         return;
     }
     if (!clipboardLink().isEmpty()) { pasteLink(); return; }
+    const QString text = m->text();
     QString html;
-    if (m->hasHtml()) html = rich::cleanPaste(m->html());
-    else if (m->hasText())
-        for (const QString &line : m->text().split('\n'))
-            html += "<div dir=\"auto\">" + (line.trimmed().isEmpty() ? QString("<br>") : QString(line).remove('\r').toHtmlEscaped()) + "</div>";
+    if (plain) html = md::plainToHtml(text);
+    else if (m->hasFormat(kTextMime)) html = QString::fromUtf8(m->data(kTextMime));
+    else {
+        // Markdown and LaTeX, as ChatGPT and others give them, unless the page they were copied from has them drawn already
+        static const QRegularExpression drawn("<(h[1-6]|b|strong|li|table|math|blockquote|pre)[\\s>]|class=\"[^\"]*katex|data-math=", QRegularExpression::CaseInsensitiveOption);
+        const bool written = md::looksLike(text);
+        if (m->hasHtml() && !(written && !m->html().contains(drawn))) html = rich::cleanPaste(m->html());
+        if (html.isEmpty()) html = written ? md::toHtml(text) : md::plainToHtml(text);
+    }
     if (html.isEmpty()) return;
     if (t) {
-        QTextDocument tmp;
-        rich::load(&tmp, html, textStyle());
-        for (auto b = tmp.begin(); b.isValid(); b = b.next()) { // pasted lines get their own ids
-            QTextCursor bc(b);
-            QTextBlockFormat bf = bc.blockFormat();
-            bf.clearProperty(rich::IdProp);
-            bc.setBlockFormat(bf);
+        QTextCursor c = t->textCursor();
+        if (c.blockFormat().stringProperty(rich::TagProp) == "pre") { // code takes only the letters
+            c.insertText(QString(text).remove('\r').replace('\n', QChar::LineSeparator));
+        } else if (static const QRegularExpression oneLine("^<div dir=\"\\w+\"( data-id=\"[^\"]*\")?>((?!<div).)*</div>$");
+                   oneLine.match(html).hasMatch() && !html.contains("<table")) {
+            // words into the middle of a line keep to that line and its look
+            rich::insert(c, "<span>" + html.mid(html.indexOf('>') + 1).chopped(6) + "</span>", styleAt(c));
+        } else {
+            rich::insert(c, html, textStyle());
         }
-        t->textCursor().insertFragment(QTextDocumentFragment(&tmp));
+        t->setTextCursor(c);
+        widenFor(t);
     } else {
         insertHtml(html, newSpot());
+        if (TextBox *made = m_boxes.value(m_data.blocks.last().value("id").toString())) widenFor(made);
     }
+    emit stateChanged();
+}
+
+/// The page's text, at the size the cursor writes in.
+rich::Style PageView::styleAt(const QTextCursor &c) const {
+    rich::Style st = textStyle();
+    if (const int px = c.charFormat().intProperty(QTextFormat::FontPixelSize)) st.size = px;
+    return st;
 }
 
 void PageView::eraseAllInk() {

@@ -76,6 +76,7 @@ private:
     QList<QPair<QToolButton *, QString>> m_icons;
     QComboBox *m_font = nullptr, *m_size = nullptr, *m_style = nullptr;
     QLabel *m_zoomLabel = nullptr;
+    int m_tabBefore = 0; // the ribbon tab to go back to when the cursor leaves a table
     QSystemTrayIcon *m_tray = nullptr;
     bool m_quitting = false, m_saidTray = false;
     bool m_floating = false, m_dragging = false;
