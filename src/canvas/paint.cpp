@@ -85,13 +85,17 @@ QRectF imageRect(const QJsonObject &o) {
     return {r.center().x() - hw, r.center().y() - hh, hw * 2, hh * 2};
 }
 
-void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing) {
+void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing, const QColor &look) {
     const QString rule = paper.value("rule").toString("lines-college");
     const QString kind = ruleKind(rule);
     if (kind.isEmpty()) return;
     const double own = paper.value("gap").toDouble();
     const double sp = own >= 8 && own <= 400 ? own : ruleSpacing(rule);
     QColor c = ruleColor(paper.value("color").toString("blue"));
+    // every new page is written "blue": that is nobody's choice
+    if (look.isValid() && paper.value("line").toString().isEmpty() && paper.value("color").toString("blue") == "blue"
+        && paper.value("bg").toString().isEmpty())
+        c = look;
     // the colour that came with the page goes with the page it was chosen for: on a dark one instead of a white one it would glare
     auto light = [](const QColor &x) { return 0.299 * x.redF() + 0.587 * x.greenF() + 0.114 * x.blueF(); };
     if (const QColor line(paper.value("line").toString()); line.isValid() && std::abs(light(line) - light(page)) < 0.5) c = line;

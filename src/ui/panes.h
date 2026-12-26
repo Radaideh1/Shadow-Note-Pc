@@ -7,8 +7,13 @@
 
 class QLabel;
 class QHBoxLayout;
+class QVBoxLayout;
 
 namespace sn {
+
+class Part;
+class SkinBanner;
+class SkinFoot;
 
 class Tree : public QTreeWidget {
     Q_OBJECT
@@ -32,6 +37,10 @@ public:
     Panes(Library *lib, QWidget *parent = nullptr);
 
     void refresh();
+    /// After the look has changed: frames, pictures and the room between the parts.
+    void restyle();
+    /// They lie over the page (a narrow window) instead of beside it.
+    void setFloating(bool on);
     /// Show the bag, book and page this item lives in.
     void reveal(const QString &id);
     QString bag() const { return m_bag; }
@@ -52,6 +61,10 @@ signals:
     void addOneNote(const QString &sectionId);
     void toast(const QString &text);
 
+protected:
+    void resizeEvent(QResizeEvent *e) override;
+    bool eventFilter(QObject *o, QEvent *e) override;
+
 private:
     void fill();
     // open or closed is how this device looks at the tree: kept here, never in the synced record
@@ -68,6 +81,12 @@ private:
 
     Library *m_lib;
     QHBoxLayout *m_row;
+    struct Column { QWidget *box; Part *head, *list; QVBoxLayout *rows, *inside; QHBoxLayout *adders = nullptr; };
+    QList<Column> m_columns;
+    SkinBanner *m_banner = nullptr;
+    SkinFoot *m_foot = nullptr;
+    Part *m_back = nullptr; // under the columns while they lie over the page
+    void pictures();
     Tree *m_bags, *m_books, *m_sections;
     QWidget *m_bagsBox, *m_booksBox, *m_sectionsBox;
     QLabel *m_bagsHead, *m_booksHead, *m_sectionsHead;

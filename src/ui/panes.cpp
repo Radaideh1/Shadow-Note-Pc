@@ -1,5 +1,6 @@
 #include "panes.h"
 #include "pickers.h"
+#include "skin.h"
 #include "theme.h"
 #include <QApplication>
 #include <QClipboard>
@@ -79,8 +80,31 @@ private:
     double m_from = 0;
 };
 
+// In a look with pictures the chosen row has a glowing edge. The glow stays inside the row: a row is
+// drawn anew by itself.
+static void chosenRow(QPainter *g, const QRect &row, int left) {
+    const Theme &th = Theme::get();
+    const QRectF r = QRectF(row).adjusted(5, 4, -5, -4);
+    g->save();
+    g->setRenderHint(QPainter::Antialiasing);
+    for (int glow = 4; glow > 0; --glow) {
+        QColor c = th.accent();
+        c.setAlphaF(0.55f * float(5 - glow) / 11);
+        g->setPen(QPen(c, 2));
+        g->drawRoundedRect(r.adjusted(-glow, -glow, glow, glow), 8 + glow, 8 + glow);
+    }
+    g->setPen(QPen(th.accent(), 1.6));
+    g->setBrush(th.c(th.p().selb));
+    g->drawRoundedRect(r, 8, 8);
+    g->setPen(Qt::NoPen);
+    g->setBrush(th.accent());
+    g->drawRoundedRect(QRectF(std::max(left, row.left() + 9) + 2, r.center().y() - 9, 3.5, 18), 1.7, 1.7);
+    g->restore();
+}
+
 // Groups and sections show whether they are open: a small mark at the end of the row, drawn, not typed.
 void Tree::drawRow(QPainter *g, const QStyleOptionViewItem &option, const QModelIndex &index) const {
+    if (Theme::get().skin() && selectionModel()->isSelected(index)) chosenRow(g, option.rect, visualRect(index).left());
     QTreeWidget::drawRow(g, option, index);
     const QVariant open = index.data(kOpen);
     if (!open.isValid()) return;
@@ -97,16 +121,18 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
     m_row->setContentsMargins(0, 0, 0, 0);
     m_row->setSpacing(0);
     setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+    m_back = new Part(Part::Side, this);
     m_bags = column("bags", "Bags", &m_bagsHead, &m_bagsBox);
     m_books = column("books", "Books", &m_booksHead, &m_booksBox);
     m_sections = column("sections", "Sections", &m_sectionsHead, &m_sectionsBox);
 
     // the buttons that add things sit under each column's name, where the eye starts
-    auto adders = [this](QWidget *box) {
+    auto adders = [this](int column) {
         auto *row = new QHBoxLayout;
         row->setContentsMargins(8, 0, 8, 6);
         row->setSpacing(6);
-        static_cast<QVBoxLayout *>(box->layout())->insertLayout(1, row);
+        m_columns[column].inside->insertLayout(0, row);
+        m_columns[column].adders = row;
         return row;
     };
     auto adder = [this](QHBoxLayout *row, const QString &text, const QString &tip, std::function<void()> fn, int stretch = 1) {
@@ -121,11 +147,11 @@ Panes::Panes(Library *lib, QWidget *parent) : QWidget(parent), m_lib(lib) {
         row->addWidget(b, stretch);
         return b;
     };
-    adder(adders(m_bagsBox), "+  Add bag", "New bag", [this] { newItem("bag", {}); });
-    auto *books = adders(m_booksBox);
+    adder(adders(0), "+  Add bag", "New bag", [this] { newItem("bag", {}); });
+    auto *books = adders(1);
     adder(books, "+  Book", "New book (inside the group you are in), with its first section and page", [this] { newItem("book", bookParent()); });
     adder(books, "+  Group", "New group of books", [this] { newItem("group", m_bag); });
-    auto *secs = adders(m_sectionsBox);
+    auto *secs = adders(2);
     adder(secs, "+  Page", "New page (Ctrl+N)", [this] { newItem("page", currentSection()); }, 3)->setProperty("main", true);
     adder(secs, "+  Section", "New section (Ctrl+Shift+N)", [this] { newItem("section", m_book); }, 3);
     adder(secs, "PDF", "A new page from a PDF", [this] { emit addPdf(currentSection()); }, 1);
@@ -204,12 +230,27 @@ Tree *Panes::column(const QString &name, const QString &title, QLabel **head, QW
     auto *l = new QVBoxLayout(w);
     l->setContentsMargins(0, 0, 0, 0);
     l->setSpacing(2);
+    auto part = [&](Part::Kind kind, QVBoxLayout *&in) {
+        auto *p = new Part(kind, w);
+        in = new QVBoxLayout(p);
+        in->setContentsMargins(0, 0, 0, 0);
+        in->setSpacing(2);
+        return p;
+    };
+    QVBoxLayout *top = nullptr, *inside = nullptr;
+    Part *headPart = part(Part::Head, top), *list = part(Part::List, inside);
     *head = new QLabel(title, w);
     (*head)->setObjectName("paneHead");
-    l->addWidget(*head);
+    top->addWidget(*head);
+    l->addWidget(headPart);
+    if (name == "sections") l->addWidget(m_banner = new SkinBanner(w));
     auto *t = new Tree(w);
     t->setStyleSheet("QTreeWidget{background:transparent;}");
-    l->addWidget(t, 1);
+    inside->addWidget(t, 1);
+    l->addWidget(list, 1);
+    if (name == "sections") l->addWidget(m_foot = new SkinFoot(w));
+    w->installEventFilter(this);
+    m_columns << Column{w, headPart, list, l, inside};
     m_row->addWidget(w);
     auto *grip = new Grip(w, key, least);
     m_row->addWidget(grip);
@@ -253,6 +294,42 @@ QString Panes::bookParent() const {
 }
 
 void Panes::refresh() { fill(); }
+
+void Panes::restyle() {
+    const Skin *k = Theme::get().skin();
+    const bool boxed = k && k->boxed;
+    const int edge = boxed ? int(std::ceil(k->line)) + 1 : 0;
+    for (const Column &c : std::as_const(m_columns)) {
+        c.rows->setSpacing(boxed ? k->gap() : 2);
+        c.rows->setContentsMargins(0, boxed ? k->gap() : 0, 0, boxed ? k->gap() : 0);
+        c.head->layout()->setContentsMargins(edge, edge, edge, edge);
+        c.inside->setContentsMargins(edge, edge + (boxed ? 6 : 0), edge, edge);
+        // side by side the buttons are as wide as each other
+        for (int i = 0; c.adders && i < c.adders->count(); ++i)
+            c.adders->setStretch(i, !k && c.adders->count() == 3 && i < 2 ? 3 : 1);
+    }
+    pictures();
+    update();
+}
+
+void Panes::pictures() {
+    const QWidget *w = m_sectionsBox;
+    m_banner->restyle(w->width());
+    m_foot->restyle(w->width(), w->height());
+}
+
+bool Panes::eventFilter(QObject *o, QEvent *e) {
+    if (o == m_sectionsBox && e->type() == QEvent::Resize && Theme::get().skin()) pictures();
+    return QWidget::eventFilter(o, e);
+}
+
+void Panes::setFloating(bool on) { m_back->setSide(on ? 1 : 0); }
+
+void Panes::resizeEvent(QResizeEvent *e) {
+    QWidget::resizeEvent(e);
+    m_back->setGeometry(rect());
+    m_back->lower();
+}
 
 void Panes::fill() {
     if (m_filling) return;
@@ -319,6 +396,7 @@ void Panes::fill() {
             if (sid == m_current) m_sections->setCurrentItem(si);
         }
     m_booksHead->setText(m_bag.isEmpty() ? "Books" : m_lib->item(m_bag).value("title").toString());
+    m_banner->setTitle(m_book.isEmpty() ? QString() : m_lib->item(m_book).value("title").toString());
     m_sectionsHead->setText(m_book.isEmpty() ? "Sections" : m_lib->item(m_book).value("title").toString());
     m_filling = false;
 }

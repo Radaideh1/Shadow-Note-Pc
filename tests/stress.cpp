@@ -298,7 +298,7 @@ int main(int argc, char **argv) {
             lib.restore(id);
             if (!views().isEmpty() && views().first()->pageId().isEmpty()) emit panes->openPage(id);
         } else if (what < 98) {
-            if (!pick(3)) sn::Theme::get().setMode(QStringList{"light", "dark", "sepia", "night"}.at(pick(4)));
+            if (!pick(3)) sn::Theme::get().setMode(QStringList{"light", "dark", "sepia", "space", "wood", "shuttle", "japan"}.at(pick(7)));
             else w.resize(pick(2) ? 940 : 1300, 820);
         } else {
             QTest::qWait(pick(2) ? 20 : 750); // the timers get their turn (saving, titles)

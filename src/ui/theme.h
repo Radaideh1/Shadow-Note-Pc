@@ -1,4 +1,4 @@
-// Looks (the same seven as the iPad), accent colour, icons and user preferences.
+// Looks (the same as the iPad: seven plain ones, and those with pictures, see skin.h), accent colour, icons and user preferences.
 #pragma once
 #include <QColor>
 #include <QIcon>
@@ -22,7 +22,10 @@ struct Pen {
     double width = 3.5;
 };
 
+/// The plain looks first, then the ones with pictures.
 const QList<Palette> &palettes();
+
+struct Skin;
 
 class Theme : public QObject {
     Q_OBJECT
@@ -30,7 +33,11 @@ public:
     static Theme &get();
     const Palette &p() const;
     QColor c(QRgb v) const { return QColor::fromRgb(v); }
-    QColor accent() const;
+    /// How a look with pictures dresses the window; nothing for the plain ones.
+    const Skin *skin() const;
+    QColor accent() const { return accent(mode()); }
+    /// Each look with pictures keeps an accent of its own; the plain ones share one.
+    QColor accent(const QString &look) const;
     QColor onAccent() const;
     QString mode() const;
     void setMode(const QString &id);

@@ -1,5 +1,6 @@
 #include "dialogs.h"
 #include "pickers.h"
+#include "skin.h"
 #include "theme.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -26,6 +27,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QFile>
 #include <QSpinBox>
 #include <QTabWidget>
@@ -90,11 +92,26 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
     auto *look = new QWidget;
     auto *ll = new QVBoxLayout(look);
     ll->addWidget(new QLabel("Theme"));
-    auto *grid = new QGridLayout;
+    auto *themes = new QWidget;
+    auto *grid = new QGridLayout(themes);
+    grid->setContentsMargins(0, 0, 0, 0);
     grid->setSpacing(6);
+    auto *area = new QScrollArea;
+    area->setWidgetResizable(true);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }");
+    area->setWidget(themes);
     QList<QToolButton *> cards;
     int at = 0;
+    bool pictures = false;
     for (const Palette &p : palettes()) {
+        if (!pictures && Skin::of(p.id)) {
+            pictures = true;
+            at = (at + 3) / 4 * 4;
+            grid->addWidget(new QLabel("With pictures"), at / 4, 0, 1, 4);
+            at += 4;
+        }
         auto *b = new QToolButton;
         b->setObjectName("tile");
         b->setText(QString(p.name).replace("&", "&&"));
@@ -114,10 +131,26 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
             b->setIcon(QIcon(pick::themeCard(id.toLatin1().constData(), Theme::get().mode() == id)));
         }
     });
-    ll->addLayout(grid);
-    ll->addStretch();
+    ll->addWidget(area, 1);
+    // the one in use is in sight
+    QTimer::singleShot(0, area, [area, cards] {
+        for (QToolButton *b : cards)
+            if (b->property("theme").toString() == Theme::get().mode()) area->ensureWidgetVisible(b, 0, 30);
+    });
     ll->addWidget(new QLabel("Accent colour"));
     auto *acc = new QHBoxLayout;
+    // a look with pictures starts with a colour of its own: the way back to it
+    auto *own = button({}, acc);
+    own->setIconSize(QSize(24, 24));
+    own->setToolTip("This theme's own colour");
+    connect(own, &QPushButton::clicked, this, [] { if (const Skin *k = Theme::get().skin()) Theme::get().setAccent(k->accent.name()); });
+    auto ownColour = [own] {
+        const Skin *k = Theme::get().skin();
+        own->setVisible(k != nullptr);
+        if (k) own->setIcon(Theme::dot(k->accent, 20));
+    };
+    ownColour();
+    connect(&th, &Theme::changed, own, ownColour);
     for (const auto &a : Theme::accents()) {
         auto *b = button({}, acc);
         b->setIcon(Theme::dot(QColor(a.second), 20));

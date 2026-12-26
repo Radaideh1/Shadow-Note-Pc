@@ -1,5 +1,6 @@
 #include "pickers.h"
 #include "canvas/paint.h"
+#include "skin.h"
 #include "theme.h"
 #include <QColorDialog>
 #include <QGridLayout>
@@ -86,6 +87,8 @@ void customColor(QMenu &m, QWidget *parent, const QColor &start, std::function<v
 }
 
 static QPixmap sheet(const QJsonObject &paper, const QColor &bg, const QSize &size) {
+    const Skin *k = Theme::get().skin();
+    const QColor look = k ? k->rule : QColor();
     QPixmap px = canvas(size);
     QPainter g(&px);
     g.setRenderHint(QPainter::Antialiasing);
@@ -96,8 +99,8 @@ static QPixmap sheet(const QJsonObject &paper, const QColor &bg, const QSize &si
     g.setRenderHint(QPainter::Antialiasing, false);
     // a piece of the real page, shrunk so a few lines show, drawn stronger to be seen at this size
     g.scale(0.55, 0.55);
-    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true);
-    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true, look);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true, look);
     g.resetTransform();
     g.setClipping(false);
     g.setRenderHint(QPainter::Antialiasing);
@@ -133,6 +136,8 @@ QPixmap themeCard(const char *id, bool current, const QSize &size) {
     const Palette *p = &palettes()[0];
     for (const Palette &x : palettes())
         if (QString(x.id) == id) p = &x;
+    const Skin *k = Skin::of(id);
+    const QColor accent = th.accent(id);
     QPixmap px = canvas(size);
     QPainter g(&px);
     g.setRenderHint(QPainter::Antialiasing);
@@ -144,30 +149,57 @@ QPixmap themeCard(const char *id, bool current, const QSize &size) {
     g.fillRect(QRectF(0, 0, w, h * 0.2), th.c(p->rib));
     g.fillRect(QRectF(0, h * 0.2, w * 0.3, h), th.c(p->pane));
     g.fillRect(QRectF(w * 0.04, h * 0.3, w * 0.22, h * 0.1), th.c(p->selb));
-    g.fillRect(QRectF(w * 0.4, h * 0.36, w * 0.48, h * 0.07), th.c(p->ink));
-    g.fillRect(QRectF(w * 0.4, h * 0.52, w * 0.4, h * 0.06), th.c(p->mute));
-    g.fillRect(QRectF(w * 0.4, h * 0.72, w * 0.22, h * 0.12), th.accent());
+    if (k) {
+        // its picture on the side, and the accent on the bar
+        const QRect side(0, int(h * 0.2), int(w * 0.38), int(std::ceil(h * 0.8)));
+        g.fillRect(side, th.c(p->pane));
+        skin::cover(g, side, k->cardPicture(), k->footAnchor == Qt::AlignBottom ? Qt::AlignVCenter : k->footAnchor);
+        g.setPen(Qt::NoPen);
+        g.setBrush(accent);
+        g.drawRoundedRect(QRectF(w / 2 - 14, h * 0.1 - 3.5, 28, 7), 3.5, 3.5);
+    }
+    const double left = k ? 0.46 : 0.4;
+    const QColor words = k ? isLight(th.c(p->paper)) ? QColor("#1d1d1f") : QColor("#f2f2f2") : th.c(p->ink);
+    g.fillRect(QRectF(w * left, h * 0.36, w * (0.88 - left), h * 0.07), words);
+    g.fillRect(QRectF(w * left, h * 0.52, w * (0.8 - left), h * 0.06), th.c(p->mute));
+    g.fillRect(QRectF(w * left, h * 0.72, w * 0.22, h * 0.12), accent);
     g.setClipping(false);
     g.setBrush(Qt::NoBrush);
-    g.setPen(current ? QPen(th.accent(), 3) : QPen(QColor(128, 128, 128, 140), 1));
+    if (k) {
+        g.setPen(QPen(k->edgeBrush(QRectF(0, 0, w, h)), 3));
+        g.drawRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), 8, 8);
+    }
+    g.setPen(current ? QPen(accent, 3) : QPen(QColor(128, 128, 128, 140), 1));
     g.drawRoundedRect(QRectF(1.5, 1.5, w - 3, h - 3), 8, 8);
     return px;
 }
 
 void themes(QMenu &m, std::function<void(const QString &)> chosen) {
-    auto *w = new QWidget;
-    auto *grid = new QGridLayout(w);
-    grid->setContentsMargins(6, 4, 6, 4);
-    grid->setSpacing(4);
-    int i = 0;
-    for (const Palette &p : palettes()) {
-        const bool current = Theme::get().mode() == p.id;
-        auto *b = tile(themeCard(p.id, current), p.name, p.name, current);
-        QObject::connect(b, &QToolButton::clicked, &m, [&m, chosen, v = QString(p.id)] { m.close(); chosen(v); });
-        grid->addWidget(b, i / 4, i % 4);
-        ++i;
-    }
-    put(m, w);
+    auto cards = [&m, chosen](QMenu &into, bool pictures, int columns) {
+        auto *w = new QWidget;
+        auto *grid = new QGridLayout(w);
+        grid->setContentsMargins(6, 4, 6, 4);
+        grid->setSpacing(4);
+        int i = 0;
+        for (const Palette &p : palettes()) {
+            if ((Skin::of(p.id) != nullptr) != pictures) continue;
+            const bool current = Theme::get().mode() == p.id;
+            auto *b = tile(themeCard(p.id, current), p.name, p.name, current);
+            QObject::connect(b, &QToolButton::clicked, &m, [&m, &into, chosen, v = QString(p.id)] {
+                into.close();
+                m.close();
+                chosen(v);
+            });
+            grid->addWidget(b, i / columns, i % columns);
+            ++i;
+        }
+        put(into, w);
+    };
+    cards(m, false, 4);
+    m.addSeparator();
+    // its cards are drawn when it is opened
+    QMenu *more = m.addMenu("With pictures");
+    QObject::connect(more, &QMenu::aboutToShow, more, [cards, more] { if (more->isEmpty()) cards(*more, true, 5); });
 }
 
 QList<Choice> named(const QStringList &hexAndNames) {

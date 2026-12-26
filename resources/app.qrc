@@ -15,5 +15,42 @@
     <file>icons/IconHighlighter.png</file>
     <file>icons/IconPen.png</file>
     <file>icons/IconSection.png</file>
+    <file>skins/SkinBannerAutumn.jpg</file>
+    <file>skins/SkinBannerBlackHole.jpg</file>
+    <file>skins/SkinBannerCircuit.jpg</file>
+    <file>skins/SkinBannerCockpit.jpg</file>
+    <file>skins/SkinBannerCoder.jpg</file>
+    <file>skins/SkinBannerJapan.jpg</file>
+    <file>skins/SkinBannerJapanNight.jpg</file>
+    <file>skins/SkinBannerObservatory.jpg</file>
+    <file>skins/SkinBannerRain.jpg</file>
+    <file>skins/SkinBannerReactor.jpg</file>
+    <file>skins/SkinBannerShuttle.jpg</file>
+    <file>skins/SkinBannerShuttleDark.jpg</file>
+    <file>skins/SkinFootAutumn.jpg</file>
+    <file>skins/SkinFootBlackHole.jpg</file>
+    <file>skins/SkinFootCircuit.jpg</file>
+    <file>skins/SkinFootCockpit.jpg</file>
+    <file>skins/SkinFootCoder.jpg</file>
+    <file>skins/SkinFootJapan.jpg</file>
+    <file>skins/SkinFootJapanNight.jpg</file>
+    <file>skins/SkinFootObservatory.jpg</file>
+    <file>skins/SkinFootRain.jpg</file>
+    <file>skins/SkinFootReactor.jpg</file>
+    <file>skins/SkinFootShuttle.jpg</file>
+    <file>skins/SkinFootShuttleDark.jpg</file>
+    <file>skins/SkinTopAutumn.jpg</file>
+    <file>skins/SkinTopBlackHole.jpg</file>
+    <file>skins/SkinTopCircuit.jpg</file>
+    <file>skins/SkinTopCoder.jpg</file>
+    <file>skins/SkinTopJapan.jpg</file>
+    <file>skins/SkinTopJapanNight.jpg</file>
+    <file>skins/SkinTopObservatory.jpg</file>
+    <file>skins/SkinTopRain.jpg</file>
+    <file>skins/SkinTopReactor.jpg</file>
+    <file>skins/SkinTopWood.jpg</file>
+    <file>skins/SkinWallWood.jpg</file>
+    <file>skins/SpaceDish.png</file>
+    <file>skins/SpacePlanet.png</file>
   </qresource>
 </RCC>

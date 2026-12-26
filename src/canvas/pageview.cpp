@@ -6,6 +6,7 @@
 #include "tables.h"
 #include "ui/equation.h"
 #include "ui/pickers.h"
+#include "ui/skin.h"
 #include "ui/theme.h"
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -518,7 +519,10 @@ QColor PageView::inkColor() const {
 
 rich::Style PageView::textStyle() const {
     const QColor a = Theme::get().accent();
-    const QColor accent = m_pdfPage || lightPage() ? a.darker(135) : a;
+    QColor accent = m_pdfPage || lightPage() ? a.darker(135) : a;
+    // a light window can hold a dark page: its accent is then too dark for words on it
+    if (const Skin *k = Theme::get().skin(); k && !m_pdfPage && !lightPage() && !Theme::get().p().dark && a.lightnessF() < 0.55f)
+        accent = QColor::fromHslF(std::max(0.0f, a.hslHueF()), a.hslSaturationF(), 0.68f);
     return {inkColor(), accent, QColor(lightPage() || m_pdfPage ? "#6e6e73" : "#9a9aa2"), m_tools->textSize, kTextLine};
 }
 
@@ -2376,7 +2380,7 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     if (m_pdfPage) return;
     g->fillRect(area, paperColor());
     g->setRenderHint(QPainter::Antialiasing, false);
-    paintRules(*g, area, m_paper, paperColor(), false);
+    paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor());
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
         const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));
@@ -2395,6 +2399,16 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
                             Qt::AlignRight | Qt::AlignBottom, QString::number(sheetNumber(c, r, columns)));
     }
     g->setRenderHint(QPainter::Antialiasing, true);
+}
+
+void PageView::paintBeyond(QPainter *g, const QRectF &r) const {
+    if (m_id.isEmpty() || m_pdfPage) return;
+    const Skin *k = Theme::get().skin();
+    g->save();
+    g->setRenderHint(QPainter::Antialiasing, false);
+    g->setTransform(viewportTransform(), true);
+    paintRules(*g, viewportTransform().inverted().mapRect(r), m_paper, paperColor(), false, k ? k->rule : QColor());
+    g->restore();
 }
 
 } // namespace sn

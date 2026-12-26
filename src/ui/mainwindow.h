@@ -15,6 +15,8 @@ class QHBoxLayout;
 namespace sn {
 
 class Panes;
+class Part;
+class PageFrame;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -67,10 +69,15 @@ private:
     SyncServer *m_server;
     ToolState m_tools;
     Panes *m_panes = nullptr;
-    QWidget *m_body = nullptr;
+    Part *m_body = nullptr;
+    PageFrame *m_mainFrame = nullptr, *m_sideFrame = nullptr;
+    Part *m_nameChip = nullptr, *m_toolsChip = nullptr;
+    /// Room and frames for the look in use.
+    void dress();
     QSplitter *m_views = nullptr;
     PageView *m_main = nullptr, *m_side = nullptr, *m_active = nullptr;
-    QWidget *m_sideBox = nullptr, *m_topBar = nullptr, *m_ribbon = nullptr;
+    QWidget *m_sideBox = nullptr, *m_rail = nullptr;
+    Part *m_topBar = nullptr, *m_ribbon = nullptr;
     QStackedWidget *m_stack = nullptr;
     QTabBar *m_tabs = nullptr;
     QLabel *m_bookLabel = nullptr, *m_toast = nullptr;

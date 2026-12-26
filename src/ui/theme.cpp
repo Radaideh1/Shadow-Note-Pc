@@ -1,4 +1,5 @@
 #include "theme.h"
+#include "skin.h"
 #include "core/library.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -24,6 +25,21 @@ const QList<Palette> &palettes() {
         {"mist", "Mist", 0xedf0f3, 0xe0e5ea, 0xe6eaee, 0xe9edf1, 0xcdd4dc, 0x27313b, 0x6a7581, 0xd8dee5, 0xcfd7df, 0xf2f4f6, 0xdbe1e7, false},
         {"forest", "Forest", 0x121815, 0x19211d, 0x1d2621, 0x161d19, 0x2b3631, 0xdde5df, 0x8a9991, 0x242e29, 0x2d3933, 0x17201b, 0x0f1411, true},
         {"night", "Night blue", 0x10151f, 0x161e2d, 0x1a2334, 0x141b28, 0x29344a, 0xdce3ee, 0x8590a6, 0x212b3f, 0x29354d, 0x141b28, 0x0c111a, true},
+        // the looks with pictures: skin.cpp has their walls, frames and pictures
+        {"space", "Space station", 0x0a0e0c, 0x0d120f, 0x141914, 0x0b100d, 0x4a3626, 0xf4e6cf, 0xa89a86, 0x1f2019, 0x33260f, 0x071512, 0x040d0b, true},
+        {"cockpit", "Cockpit", 0x120d0a, 0x0d1512, 0x141c18, 0x0d1512, 0x5a4236, 0xf4e2c8, 0xab9a84, 0x1f2722, 0x3a240f, 0x061712, 0x040f0c, true},
+        {"observatory", "Observatory", 0x0d0906, 0x120d0a, 0x1a130e, 0x100c0a, 0x4a3322, 0xf7ead2, 0xab9b86, 0x241a12, 0x3a2412, 0x0d0d0c, 0x070605, true},
+        {"circuit", "Circuit jungle", 0x0b0e09, 0x0d120d, 0x161b13, 0x0d120d, 0x443f2c, 0xf2ead2, 0xa39d86, 0x20261a, 0x3a3410, 0x0b100f, 0x060908, true},
+        {"reactor", "Control room", 0x10130f, 0x121512, 0x1c201b, 0x121512, 0x44483c, 0xeeece0, 0xa3a494, 0x262a22, 0x38330f, 0x0c110f, 0x070a09, true},
+        {"autumn", "Autumn", 0x100b0a, 0x120d0c, 0x1d1410, 0x120d0c, 0x4d3020, 0xf9e9d6, 0xb09a86, 0x261a13, 0x40240f, 0x0d0b0d, 0x080607, true},
+        {"wood", "Old wood", 0x120b06, 0x1a1109, 0x20150b, 0x130d08, 0x4a321a, 0xf8eed8, 0xb5a184, 0x2a1c0f, 0x40290c, 0x0b0a0a, 0x070504, true},
+        {"blackhole", "Black hole", 0x050509, 0x08080f, 0x101019, 0x08080f, 0x2c2c3a, 0xf0f0f6, 0x9c9cae, 0x1b1b27, 0x20202e, 0x06070f, 0x040409, true},
+        {"coder", "Night coder", 0x090c11, 0x0b0e14, 0x141822, 0x0b0e14, 0x2c313c, 0xf2efea, 0x9da0aa, 0x1c212c, 0x37200f, 0x0b0d13, 0x07080c, true},
+        {"rain", "Rainy night", 0x080e0c, 0x0a110f, 0x131b17, 0x0a110f, 0x26352c, 0xecf1e6, 0x97a598, 0x1a2520, 0x24331a, 0x07100f, 0x040a09, true},
+        {"shuttle", "Shuttle", 0x121315, 0x141517, 0x1f2023, 0x141517, 0x3a3b3f, 0xf6f6f7, 0x9c9da2, 0x26272b, 0x2b2c30, 0x0e0f11, 0x08090a, true},
+        {"shuttleDark", "Shuttle dark", 0x060607, 0x050506, 0x111113, 0x050506, 0x2e2e31, 0xf6f6f7, 0x98989d, 0x1a1a1d, 0x232326, 0x060607, 0x030303, true},
+        {"japan", "Japan", 0xecd5b1, 0xeed9b8, 0xf2e2c6, 0xf0dec0, 0xc9ab80, 0x2a1712, 0x75593f, 0xe4c9a0, 0xe5b49a, 0x10222e, 0xb99c74, false},
+        {"japanNight", "Japan night", 0x0c151c, 0x101b24, 0x172530, 0x101b24, 0x33434e, 0xf2e2c8, 0x9fa3a0, 0x1c2c38, 0x3a1d20, 0x0d1a23, 0x081118, true},
     };
     return p;
 }
@@ -129,10 +145,17 @@ QList<QPair<QString, QString>> Theme::accents() {
             {"Green", "#3fbf7f"}, {"Orange", "#f08c3a"}, {"Red", "#e5534b"}, {"Pink", "#e46fb4"}};
 }
 
-QColor Theme::accent() const { return QColor(m_prefs.value("theme/accent", "#d4a72c").toString()); }
+const Skin *Theme::skin() const { return Skin::of(mode()); }
+
+static QString accentKey(const QString &look) { return Skin::of(look) ? "theme/accent." + look : QString("theme/accent"); }
+
+QColor Theme::accent(const QString &look) const {
+    const Skin *k = Skin::of(look);
+    return QColor(m_prefs.value(accentKey(look), k ? k->accent.name() : QString("#d4a72c")).toString());
+}
 QColor Theme::onAccent() const { return isLight(accent()) ? QColor(0x14, 0x14, 0x16) : QColor(Qt::white); }
 void Theme::setMode(const QString &id) { m_prefs.setValue("theme/mode", id); emit changed(); }
-void Theme::setAccent(const QString &hex) { m_prefs.setValue("theme/accent", hex); emit changed(); }
+void Theme::setAccent(const QString &hex) { m_prefs.setValue(accentKey(mode()), hex); emit changed(); }
 
 QPalette Theme::palette() const {
     const Palette &x = p();
@@ -218,6 +241,27 @@ QCheckBox { spacing: 9px; padding: 3px 0; }
 QCheckBox::indicator { width: 17px; height: 17px; border-radius: 5px; border: 1px solid @mute; background: @pane2; }
 QCheckBox::indicator:checked { background: @acc; border-color: @acc; image: url(:/icons/check.svg); }
 )");
+    if (const Skin *k = skin()) {
+        s += QStringLiteral(R"(
+#topBar, #ribbon, #rail, #bags, #books, #sections, #grip, #ribbon QScrollArea, #ribbon QScrollArea > QWidget > QWidget { background: transparent; border: 0; }
+QSplitter::handle, QAbstractScrollArea::corner { background: transparent; border: 0; }
+#ribbon QComboBox { background: @bg; }
+#paneHead { padding: 9px 12px; color: @head; }
+#bookName { color: @head; }
+#ribbonTabs::tab { padding: 11px 20px; border: 0; }
+#ribbonTabs::tab:selected { border: 0; }
+QToolButton:checked, QPushButton:checked { background: @selb; border-color: @acc; }
+#adder, #adder[main="true"] { background: @veil; color: @acc; border: 1px solid @thin; border-radius: 8px; min-height: 26px; }
+#adder:hover, #adder[main="true"]:hover { background: @selb; border-color: @acc; }
+QTreeWidget::item { min-height: 36px; }
+QTreeWidget::item:selected, QTreeWidget::item:selected:hover { background: transparent; border-left: 3px solid transparent; }
+)");
+        if (!k->boxed) s += "#rail, #grip { border-right: 1px solid @line; }\n";
+        auto see = [](QColor c, int alpha) { return QString("rgba(%1,%2,%3,%4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(alpha); };
+        s.replace("@head", h(k->headInk.value_or(x.ink)));
+        s.replace("@veil", see(c(x.bg), 115));
+        s.replace("@thin", see(accent(), 153));
+    }
     const QList<QPair<QString, QString>> map{
         {"@onacc", onAccent().name()}, {"@acc", accent().name()}, {"@bg", h(x.bg)}, {"@pane2", h(x.pane2)},
         {"@pane", h(x.pane)}, {"@rib", h(x.rib)}, {"@line", h(x.line)}, {"@ink", h(x.ink)},

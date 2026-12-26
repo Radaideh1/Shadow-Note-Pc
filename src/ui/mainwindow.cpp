@@ -2,6 +2,7 @@
 #include "dialogs.h"
 #include "panes.h"
 #include "pickers.h"
+#include "skin.h"
 #include "theme.h"
 #include "canvas/onenote.h"
 #include <QTextTable>
@@ -55,7 +56,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     loadToolState(m_tools);
     PdfStore::get().setFolder(lib->dir() + "/files");
 
-    auto *central = new QWidget(this);
+    auto *central = new Part(Part::Wall, this);
     auto *v = new QVBoxLayout(central);
     v->setContentsMargins(0, 0, 0, 0);
     v->setSpacing(0);
@@ -65,11 +66,11 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     v->addWidget(m_topBar);
     v->addWidget(m_ribbon);
 
-    m_body = new QWidget(central);
+    m_body = new Part(Part::Body, central);
     auto *body = new QHBoxLayout(m_body);
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(0);
-    auto *rail = new QWidget(m_body);
+    auto *rail = m_rail = new QWidget(m_body);
     rail->setObjectName("rail");
     rail->setAttribute(Qt::WA_StyledBackground);
     rail->setFixedWidth(44);
@@ -101,7 +102,8 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     m_views->setHandleWidth(7);
     m_views->setChildrenCollapsible(false);
     m_main = makeView();
-    m_views->addWidget(m_main);
+    m_mainFrame = new PageFrame(m_main);
+    m_views->addWidget(m_mainFrame);
     body->addWidget(rail);
     body->addWidget(m_panes);
     body->addWidget(m_views, 1);
@@ -109,6 +111,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     m_shownMode = std::clamp(Theme::get().prefs().value("panes/mode", 0).toInt(), 0, 1);
     m_panes->setMode(m_shownMode);
     m_active = m_main;
+    m_panes->installEventFilter(this);
 
     m_toast = new QLabel(central);
     m_toast->setObjectName("toast");
@@ -271,7 +274,9 @@ void MainWindow::openAside(const QString &id) {
         l->addLayout(bar);
         m_side = makeView();
         m_side->setMinimumWidth(280);
-        l->addWidget(m_side, 1);
+        m_sideFrame = new PageFrame(m_side);
+        m_sideFrame->restyle();
+        l->addWidget(m_sideFrame, 1);
         m_views->addWidget(m_sideBox);
         const int w = m_views->width() / 2;
         m_views->setSizes({w, w});
@@ -305,23 +310,29 @@ void MainWindow::closeAside() {
     m_sideBox->deleteLater();
     m_sideBox = nullptr;
     m_side = nullptr;
+    m_sideFrame = nullptr;
     syncButtons();
 }
 
 // ---------------------------------------------------------------- top bar and ribbon
 
 void MainWindow::buildTopBar() {
-    m_topBar = new QWidget;
+    m_topBar = new Part(Part::Top);
     m_topBar->setObjectName("topBar");
     m_topBar->setAttribute(Qt::WA_StyledBackground);
     auto *l = new QHBoxLayout(m_topBar);
     l->setContentsMargins(10, 0, 8, 0);
-    m_bookLabel = new QLabel("Shadow Note");
+    m_nameChip = new Part(Part::Chip);
+    auto *name = new QHBoxLayout(m_nameChip);
+    name->setContentsMargins(0, 0, 0, 0);
+    m_bookLabel = new BookLabel("Shadow Note");
+    m_bookLabel->setObjectName("bookName");
     m_bookLabel->setStyleSheet("font-weight:600;font-size:14px;");
-    m_bookLabel->setMinimumWidth(180);
-    l->addWidget(m_bookLabel);
+    name->addWidget(m_bookLabel);
+    l->addWidget(m_nameChip);
     l->addStretch();
-    m_tabs = new QTabBar;
+    m_tabs = new RibbonTabs;
+    m_tabs->setObjectName("ribbonTabs");
     for (const char *t : {"Home", "Insert", "Draw", "View", "Table"}) m_tabs->addTab(t);
     m_tabs->setTabVisible(4, false); // there while the cursor is in a table
     m_tabs->setDrawBase(false);
@@ -331,13 +342,19 @@ void MainWindow::buildTopBar() {
     m_tabs->setFocusPolicy(Qt::NoFocus);
     l->addWidget(m_tabs);
     l->addStretch();
+    m_toolsChip = new Part(Part::Chip);
+    m_toolsChip->setLean(16);
+    auto *tools = new QHBoxLayout(m_toolsChip);
+    tools->setContentsMargins(0, 0, 0, 0);
+    tools->setSpacing(l->spacing());
+    l->addWidget(m_toolsChip);
     auto top = [&](const QString &key, const QString &icon, const QString &tip, std::function<void()> fn) {
         auto *b = new QToolButton;
         b->setToolTip(tip);
         b->setFocusPolicy(Qt::NoFocus);
         b->setIconSize(QSize(20, 20));
         connect(b, &QToolButton::clicked, this, fn);
-        l->addWidget(b);
+        tools->addWidget(b);
         m_buttons.insert(key, b);
         m_icons << qMakePair(b, icon);
     };
@@ -377,7 +394,7 @@ static QFrame *separator() {
 }
 
 void MainWindow::buildRibbon() {
-    m_ribbon = new QWidget;
+    m_ribbon = new Part(Part::Tools);
     m_ribbon->setObjectName("ribbon");
     m_ribbon->setAttribute(Qt::WA_StyledBackground);
     m_ribbon->setFixedHeight(48);
@@ -821,6 +838,9 @@ void MainWindow::rebuildPenButtons() {
 }
 
 bool MainWindow::eventFilter(QObject *o, QEvent *e) {
+    // the side's picture is as wide as the columns
+    if (o == m_panes && (e->type() == QEvent::Resize || e->type() == QEvent::Move || e->type() == QEvent::Show || e->type() == QEvent::Hide))
+        m_body->setSide(m_floating || m_panes->isHidden() ? m_rail->width() : m_panes->geometry().right() + 1);
     auto *b = qobject_cast<QToolButton *>(o);
     const int from = b ? int(m_penButtons.indexOf(b)) : -1;
     if (from < 0) return QMainWindow::eventFilter(o, e);
@@ -866,6 +886,7 @@ void MainWindow::layoutPanes() {
     auto *body = static_cast<QHBoxLayout *>(m_body->layout());
     if (floating != m_floating) {
         m_floating = floating;
+        m_panes->setFloating(floating);
         if (floating) {
             if (m_panes->mode() != 2) m_shownMode = m_panes->mode();
             body->removeWidget(m_panes);
@@ -873,6 +894,7 @@ void MainWindow::layoutPanes() {
             m_panes->setAutoFillBackground(true);
             m_panes->setMode(2);
         } else {
+            m_panes->setAutoFillBackground(false);
             body->insertWidget(1, m_panes);
             m_panes->setMode(m_shownMode);
         }
@@ -1034,11 +1056,34 @@ void MainWindow::restyle() {
     // setting them again, even unchanged, styles every widget anew
     if (const QPalette p = Theme::get().palette(); p != qApp->palette()) qApp->setPalette(p);
     if (const QString s = Theme::get().styleSheet(); s != qApp->styleSheet()) qApp->setStyleSheet(s);
+    dress();
     for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second));
     for (PageView *p : {m_main, m_side})
         if (p) p->restyle();
     syncButtons();
     updateCloud();
+}
+
+void MainWindow::dress() {
+    const Skin *k = Theme::get().skin();
+    const int gap = k ? k->gap() : 0, edge = k && k->boxed ? int(std::ceil(k->line)) + 1 : 0;
+    m_topBar->layout()->setContentsMargins(k ? QMargins(6, 5, 6, 5) : QMargins(10, 0, 8, 0));
+    m_topBar->setMinimumHeight(k ? k->top ? 60 : 54 : 0);
+    m_topBar->setMaximumHeight(k ? k->top ? 60 : 54 : QWIDGETSIZE_MAX);
+    m_nameChip->setFixedHeight(k ? 42 : QWIDGETSIZE_MAX);
+    m_nameChip->setMinimumHeight(k ? 42 : 0);
+    m_nameChip->layout()->setContentsMargins(k ? QMargins(14, 0, 14, 0) : QMargins());
+    m_bookLabel->setMinimumWidth(k ? 40 : 180);
+    m_toolsChip->setFixedHeight(k ? 42 : QWIDGETSIZE_MAX);
+    m_toolsChip->setMinimumHeight(k ? 42 : 0);
+    m_toolsChip->layout()->setContentsMargins(k ? QMargins(k->cut > 0 ? 20 : 8, 0, 8, 0) : QMargins());
+    const QMargins around(gap, 0, gap, 0);
+    m_ribbon->setOuter(around);
+    m_ribbon->setFixedHeight(48 + (edge ? 4 : 0));
+    m_ribbon->layout()->setContentsMargins(QMargins(8, 0, 8, 0) + around + edge);
+    m_panes->restyle();
+    for (PageFrame *f : {m_mainFrame, m_sideFrame})
+        if (f) f->restyle();
 }
 
 void MainWindow::updateCloud() {
@@ -1236,6 +1281,7 @@ void MainWindow::trimMemory() {
     for (PageView *p : {m_main, m_side})
         if (p) p->trimMemory();
     dropPictures();
+    skin::trim();
     PdfStore::get().trim();
     m_lib->trimCache();
     QPixmapCache::clear();

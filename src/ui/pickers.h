@@ -23,8 +23,9 @@ void swatches(QMenu &m, const QList<Choice> &choices, const QString &current, in
 void customColor(QMenu &m, QWidget *parent, const QColor &start, std::function<void(const QString &)> chosen);
 /// Small drawings of each kind of ruled paper.
 void paperStyles(QMenu &m, const QJsonObject &paper, std::function<void(const QString &)> chosen);
-/// A card for each theme, showing what the window will look like.
+/// A card for a theme, showing what the window will look like.
 QPixmap themeCard(const char *id, bool current, const QSize &size = {132, 92});
+/// The plain themes, and a menu of those with pictures.
 void themes(QMenu &m, std::function<void(const QString &)> chosen);
 
 /// Squares to run the pointer over: how many columns and rows a new table gets.

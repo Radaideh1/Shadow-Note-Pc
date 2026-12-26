@@ -71,6 +71,9 @@ struct PageData {
 class PageView : public QGraphicsView {
     Q_OBJECT
 public:
+    QColor paperColor() const;
+    /// The rule lines carried on past the edge of the view, where a frame leaves room for its corners.
+    void paintBeyond(QPainter *g, const QRectF &viewportRect) const;
     PageView(Library *lib, ToolState *tools, QWidget *parent = nullptr);
     ~PageView() override;
 
@@ -190,7 +193,6 @@ private:
     rich::Style textStyle() const;
     /// The same for one box: those that came from OneNote have a letter size and line height of their own.
     rich::Style textStyle(const TextBox *box) const;
-    QColor paperColor() const;
     QColor inkColor() const;
     bool lightPage() const { return isLight(paperColor()); }
     static bool isLight(const QColor &c) { return 0.299 * c.redF() + 0.587 * c.greenF() + 0.114 * c.blueF() > 0.55; }
