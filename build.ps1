@@ -2,7 +2,7 @@
 param([string]$Qt = "C:\Qt\6.8.3\msvc2022_64", [string]$Qpdf = "C:\qpdf\qpdf-12.4.4-msvc64", [switch]$Deploy, [switch]$CoreOnly)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+$vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -version "[17.0,18.0)" -latest -products * -property installationPath
 $cmake = "$vs\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
 if (-not (Test-Path $cmake)) { $cmake = "cmake" }
 $app = if ($CoreOnly) { "OFF" } else { "ON" }
