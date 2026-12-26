@@ -38,16 +38,16 @@ jobs:
       - name: Window tests
         shell: pwsh
         run: |
-          .\build\Release\ui_test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\build\Release\text_test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\build\Release\onenote_test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\build\Release\picture_test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          .\build\Release\look_test.exe
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($t in "ui_test", "text_test", "onenote_test", "picture_test", "look_test") {
+            & ".\build\Release\$t.exe" 2>&1 | Tee-Object -FilePath ui.log
+            if ($LASTEXITCODE) {
+              $code = $LASTEXITCODE
+              # the log needs a login to read; failed checks are shown on the run itself
+              Get-Content ui.log | Select-String "^FAIL" | ForEach-Object { "::error::$t $_" }
+              "::error::$t ended with $code"
+              exit $code
+            }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: ShadowNote-windows
