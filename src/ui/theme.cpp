@@ -269,6 +269,7 @@ static QString iconBody(const QString &name) {
         {"paste", "<rect x='6' y='5' width='12' height='16' rx='2'/><path d='M9 5V3h6v2M9 11h6M9 15h6'/>"},
         {"textbox", "<rect x='3' y='5' width='18' height='14' rx='2'/><path d='M8 9h8M12 9v7'/>"},
         {"picture", "<rect x='3' y='4' width='18' height='16' rx='2'/><circle cx='8.500' cy='9' r='1.500'/><path d='m4 18 5-5 4 4 3-3 4 4'/>"},
+        {"onenote", "<rect x='8' y='3' width='12' height='18' rx='2'/><path d='M20 8h2M20 12h2M20 16h2M3 8h9v8H3zM5.500 14v-4l4 4v-4'/>"},
         {"pdf", "<path d='M6 3h9l4 4v14H6zM15 3v4h4M9 13h6M9 17h6'/>"},
         {"templates", "<rect x='3' y='3' width='8' height='8' rx='1.500'/><circle cx='17' cy='7' r='4'/><path d='m7 13 4 8H3zM14 14h7v7h-7z'/>"},
         {"date", "<rect x='3' y='5' width='18' height='16' rx='2'/><path d='M3 10h18M8 3v4M16 3v4'/>"},

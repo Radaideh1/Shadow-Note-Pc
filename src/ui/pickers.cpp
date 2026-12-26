@@ -118,6 +118,7 @@ void paperStyles(QMenu &m, const QJsonObject &paper, std::function<void(const QS
     int i = 0;
     for (const auto &r : ruleStyles()) {
         QJsonObject p = paper;
+        if (paper.value("rule").toString("lines-college") != r.first) p.remove("gap");
         p.insert("rule", r.first);
         auto *b = tile(sheet(p, bg, {96, 62}), r.second, r.second, paper.value("rule").toString("lines-college") == r.first);
         QObject::connect(b, &QToolButton::clicked, &m, [&m, chosen, v = r.first] { m.close(); chosen(v); });

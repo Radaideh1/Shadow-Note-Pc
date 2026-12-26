@@ -1156,9 +1156,9 @@ void PageView::dropEvent(QDropEvent *e) {
     if (e->mimeData()->hasUrls()) {
         for (const QUrl &u : e->mimeData()->urls()) {
             const QString path = u.toLocalFile();
-            if (path.endsWith(".pdf", Qt::CaseInsensitive)) {
+            if (path.endsWith(".pdf", Qt::CaseInsensitive) || path.endsWith(".one", Qt::CaseInsensitive)) {
                 // the window owns the library of files
-                emit linkActivated("pdf:" + path, {});
+                emit linkActivated("file:" + path, {});
             } else {
                 const QImage img(path);
                 if (!img.isNull()) insertImage(img, toScene(e->position()));

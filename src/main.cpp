@@ -25,7 +25,7 @@ int main(int argc, char **argv) {
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setStyle("Fusion");
 
-    // Shadow Note [--tray] [--data <folder>] [file.pdf]
+    // Shadow Note [--tray] [--data <folder>] [file.pdf | file.one]
     QStringList args = app.arguments().mid(1);
     const bool inTray = args.removeAll("--tray") > 0;
     QString dataArg;
@@ -104,7 +104,7 @@ int main(int argc, char **argv) {
             QObject::connect(s, &QLocalSocket::readyRead, &window, [s, &window] {
                 const QString path = QString::fromUtf8(s->readAll()).trimmed();
                 window.showFromTray();
-                if (path.endsWith(".pdf", Qt::CaseInsensitive)) window.importPdf(path);
+                window.openFile(path);
                 s->deleteLater();
             });
         }
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
     QObject::connect(&app, &QGuiApplication::commitDataRequest, &window, [&window](QSessionManager &) { window.saveAll(); });
 
     if (!inTray || !QSystemTrayIcon::isSystemTrayAvailable()) window.show();
-    if (file.endsWith(".pdf", Qt::CaseInsensitive)) window.importPdf(file);
+    window.openFile(file);
     if (!listening)
         QMessageBox::warning(&window, "Sync server",
                              QString("Port %1 is busy (is the old Node server still running?).\nNotes work, but other devices "

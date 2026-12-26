@@ -854,6 +854,9 @@ static QString attrs(const QTextBlock &b, QSet<QString> &ids) {
     return QString(" dir=\"%1\" data-id=\"%2\"").arg(dir, esc(id)) + (align.isEmpty() ? QString() : " style=\"text-align:" + align + '"');
 }
 
+/// The letter size that need not be written. A box with a size of its own writes every size, for the versions that do not know it.
+static int baseOf(const QTextDocument *doc) { return doc->property("sized").toBool() ? 0 : doc->defaultFont().pixelSize(); }
+
 static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids, bool head = false);
 
 static QString tableOut(QTextTable *t, int baseSize, QSet<QString> &ids) {
@@ -911,7 +914,7 @@ static QString tableOut(QTextTable *t, int baseSize, QSet<QString> &ids) {
 
 QString tableHtml(QTextTable *t) {
     QSet<QString> ids;
-    return tableOut(t, t->document()->defaultFont().pixelSize(), ids);
+    return tableOut(t, baseOf(t->document()), ids);
 }
 
 QTextTable *insertTable(QTextCursor &c, const QString &html, const Style &st) {
@@ -978,7 +981,7 @@ static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &
 
 QString save(QTextDocument *doc) {
     QSet<QString> ids;
-    return framesHtml(doc->rootFrame()->begin(), doc->defaultFont().pixelSize(), ids);
+    return framesHtml(doc->rootFrame()->begin(), baseOf(doc), ids);
 }
 
 // ---------------------------------------------------------------- what a cursor covers
@@ -1163,6 +1166,7 @@ void insertFormula(QTextCursor &c, const QString &tex, bool ownLine, const Style
 QString selected(const QTextCursor &c) {
     QTextDocument tmp;
     tmp.setDefaultFont(c.document()->defaultFont());
+    tmp.setProperty("sized", c.document()->property("sized"));
     tmp.setUndoRedoEnabled(false);
     QTextCursor(&tmp).insertFragment(c.selection());
     return save(&tmp);

@@ -89,8 +89,10 @@ void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, bool 
     const QString rule = paper.value("rule").toString("lines-college");
     const QString kind = ruleKind(rule);
     if (kind.isEmpty()) return;
-    const double sp = ruleSpacing(rule);
+    const double own = paper.value("gap").toDouble();
+    const double sp = own >= 8 && own <= 400 ? own : ruleSpacing(rule);
     QColor c = ruleColor(paper.value("color").toString("blue"));
+    if (const QColor line(paper.value("line").toString()); line.isValid()) c = line;
     if (printing) c.setAlphaF(std::min(1.0f, c.alphaF() * 1.3f));
     g.save();
     QPen pen(c, 1);

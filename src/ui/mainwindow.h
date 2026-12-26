@@ -26,6 +26,10 @@ public:
     void saveAll();
     /// Open a PDF handed to the program (drag and drop, "Open with").
     void importPdf(const QString &path, const QString &sectionId = {});
+    /// Pages from OneNote (.one): one goes into the section, several get a section of their own.
+    void importOneNote(const QString &path, const QString &sectionId = {});
+    /// A file given to the program: a PDF or OneNote pages.
+    void openFile(const QString &path);
 
 protected:
     void closeEvent(QCloseEvent *e) override;
@@ -48,6 +52,7 @@ private:
     void openAside(const QString &id);
     void closeAside();
     void addPdfPage(const QString &sectionId);
+    void addOneNote(const QString &sectionId);
     void print();
     void toast(const QString &text);
     void setTool(Tool t, int pen = -1);

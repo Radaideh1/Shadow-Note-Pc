@@ -91,7 +91,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
     QHash<QString, double> heights;
     for (const QJsonObject &b : d.blocks) {
         auto doc = std::make_unique<QTextDocument>();
-        rich::load(doc.get(), b.value("html").toString(), style);
+        rich::load(doc.get(), b.value("html").toString(), ownStyle(b, style));
         doc->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
         // text made for dark pages gets print colours
         for (auto block = doc->begin(); block.isValid(); block = block.next())

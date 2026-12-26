@@ -19,6 +19,9 @@ class QTouchEvent;
 
 namespace sn {
 
+/// The style of a box, with what the box itself says about it ("fs", "lh").
+rich::Style ownStyle(const QJsonObject &block, rich::Style st);
+
 class PageView;
 class InkLayer;
 
@@ -176,6 +179,8 @@ private:
     TextBox *addTextItem(const QJsonObject &b);
     void styleTextBox(TextBox *t);
     rich::Style textStyle() const;
+    /// The same for one box: those that came from OneNote have a letter size and line height of their own.
+    rich::Style textStyle(const TextBox *box) const;
     QColor paperColor() const;
     QColor inkColor() const;
     bool lightPage() const { return isLight(paperColor()); }

@@ -3,6 +3,7 @@
 #include "panes.h"
 #include "pickers.h"
 #include "theme.h"
+#include "canvas/onenote.h"
 #include <QTextTable>
 #include <QApplication>
 #include <QCloseEvent>
@@ -120,6 +121,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     connect(m_panes, &Panes::openPage, this, [this](const QString &id) { openPage(id); });
     connect(m_panes, &Panes::openAside, this, &MainWindow::openAside);
     connect(m_panes, &Panes::addPdf, this, &MainWindow::addPdfPage);
+    connect(m_panes, &Panes::addOneNote, this, &MainWindow::addOneNote);
     connect(m_panes, &Panes::toast, this, &MainWindow::toast);
 
     // one refresh for many changes in a row
@@ -208,7 +210,7 @@ PageView *MainWindow::makeView() {
         syncButtons();
     });
     connect(p, &PageView::linkActivated, this, [this, p](const QString &page, const QString &block) {
-        if (page.startsWith("pdf:")) { importPdf(page.mid(4)); return; }
+        if (page.startsWith("file:")) { openFile(page.mid(5)); return; }
         const QJsonObject it = m_lib->item(page);
         if (it.isEmpty() || !m_lib->isAlive(page)) {
             toast("That page is not here — it was deleted, or it has not synced yet");
@@ -526,6 +528,7 @@ void MainWindow::buildRibbon() {
         });
         m.exec(pdf->mapToGlobal(QPoint(0, pdf->height())));
     });
+    button({}, "onenote", "OneNote", "Bring in pages saved from OneNote (.one)", [this] { addOneNote(m_panes->currentSection()); });
     button({}, "templates", "Templates", "Templates", [this] {
         TemplatesDialog d(m_lib, view()->paper().value("bg").toString().isEmpty() ? isLight(Theme::get().c(Theme::get().p().paper))
                                                                                   : isLight(QColor(view()->paper().value("bg").toString())), this);
@@ -1103,6 +1106,46 @@ void MainWindow::importPdf(const QString &path, const QString &sectionId) {
                                  {"pdfs", QJsonArray{QJsonObject{{"id", newId()}, {"file", fileId}, {"name", name},
                                                                  {"x", 40}, {"y", 110}, {"w", 794}, {"pages", pages}}}}});
     openPage(id);
+}
+
+void MainWindow::openFile(const QString &path) {
+    if (path.endsWith(".pdf", Qt::CaseInsensitive)) importPdf(path);
+    else if (path.endsWith(".one", Qt::CaseInsensitive) || path.endsWith(".onepkg", Qt::CaseInsensitive)) importOneNote(path);
+}
+
+void MainWindow::addOneNote(const QString &sectionId) {
+    if (sectionId.isEmpty()) { toast("Make a section first"); return; }
+    const QStringList files = QFileDialog::getOpenFileNames(this, "Pages from OneNote", {}, "OneNote pages (*.one);;All files (*)");
+    for (const QString &f : files) importOneNote(f, sectionId);
+}
+
+void MainWindow::importOneNote(const QString &path, const QString &sectionId) {
+    const QString section = sectionId.isEmpty() ? m_panes->currentSection() : sectionId;
+    if (section.isEmpty()) { toast("Make a section first"); return; }
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) { toast("That file could not be opened"); return; }
+    if (f.size() > 500ll * 1024 * 1024) { toast("That file is too large (over 500 MB)"); return; }
+    QString error;
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const QList<one::Page> pages = one::read(f.readAll(), &error);
+    const QString name = QFileInfo(path).completeBaseName();
+    QString into = section, first;
+    QStringList lost;
+    if (pages.size() > 1) into = m_lib->addItem("section", m_lib->item(section).value("parentId").toString(), name);
+    for (const one::Page &p : pages) {
+        QJsonObject extra;
+        if (p.created > 0) extra.insert("createdAt", p.created);
+        const QString id = m_lib->addItem("page", into, p.title.isEmpty() ? pages.size() == 1 ? name : "Untitled page" : p.title, extra);
+        if (id.isEmpty()) continue;
+        m_lib->saveLocal(Kind::Doc, {{"id", id}, {"paper", p.paper}, {"strokes", p.strokes}, {"blocks", p.blocks}, {"images", p.images}, {"pdfs", QJsonArray()}});
+        if (first.isEmpty()) first = id;
+        for (const QString &x : p.lost) if (!lost.contains(x)) lost << x;
+    }
+    QApplication::restoreOverrideCursor();
+    if (first.isEmpty()) { QMessageBox::information(this, "OneNote", error.isEmpty() ? "The pages could not be saved" : error); return; }
+    openPage(first);
+    if (lost.isEmpty()) toast(pages.size() == 1 ? "The page is here" : QString("%1 pages are here").arg(pages.size()));
+    else QMessageBox::information(this, "OneNote", "The pages are here, without:\n\n" + QStringList(lost.mid(0, 12)).join("\n") + (lost.size() > 12 ? "\n…" : ""));
 }
 
 void MainWindow::print() {

@@ -11,6 +11,7 @@ A note-taking app for Windows and Linux that is also the sync server for the iPa
 - حبر (أقلام بالضغط، تظليل، ممحاة، لاسو، أشكال، مسطرة، عجلة أدوات)، ومربعات نص عربي/إنجليزي، وصور، وقوالب
 - جداول مع شريط Table خاص بها (إضافة وحذف ودمج وتقسيم وتظليل واتجاه)، ومعادلات LaTeX، ولصق إجابات ChatGPT وغيره (Markdown ومعادلات وجداول) منسّقة
 - اختصارات الكتابة: `Ctrl+Shift` من يمين لوحة المفاتيح أو يسارها لاتجاه الكتابة، `Ctrl+Alt+C` و`Ctrl+Alt+V` لنسخ شكل النص ولصقه، `Ctrl+Shift+V` للصق النص وحده، `Alt+=` لمعادلة
+- استيراد صفحات OneNote (ملفات `.one`) بحبرها وصورها ونصها وجداولها وورقها: Insert ← OneNote، أو سحب الملف إلى الصفحة
 - PDF مع الكتابة فوقه، طباعة وحفظ PDF
 - عرض مقسوم، بحث، سلة محذوفات، نسخ احتياطية يومية
 
@@ -53,7 +54,7 @@ cmake --build build --parallel
 
 `Documents/Shadow Note/shadow-data`: كل صفحة ملف مستقل، وفي `backups` آخر 14 نسخة يومية.
 
-خيارات التشغيل: `ShadowNote [--tray] [--data <folder>] [file.pdf]`
+خيارات التشغيل: `ShadowNote [--tray] [--data <folder>] [file.pdf | file.one]`
 
 ## الاختبارات
 

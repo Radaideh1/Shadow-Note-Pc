@@ -408,6 +408,7 @@ void Panes::menu(const QString &id, const QPoint &at) {
         m.addAction("Section summary", this, [this, id] { emit openPage(id); });
         add("page", "New page");
         m.addAction("New PDF page…", this, [this, id] { emit addPdf(id); });
+        m.addAction("Pages from OneNote…", this, [this, id] { emit addOneNote(id); });
     }
     if (type == "page") {
         m.addAction("Open on the right", this, [this, id] { emit openAside(id); });

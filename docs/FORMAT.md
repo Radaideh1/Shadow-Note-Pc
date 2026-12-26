@@ -25,9 +25,9 @@ There are two kinds of record, both JSON objects with a string `id` (`[A-Za-z0-9
 ### Doc (the content of one page; same `id` as its page item)
 | field | type | meaning |
 |---|---|---|
-| `paper` | object | `rule`, `color`, `a4`, `orient` (`p`/`l`), `margin`, `bg` |
+| `paper` | object | `rule`, `color`, `a4`, `orient` (`p`/`l`), `margin`, `bg`; from OneNote also `gap` (exact distance between the rules) and `line` (their exact colour) |
 | `strokes` | array | ink, see below |
-| `blocks` | array | text boxes `{id, x, y, w, html}` |
+| `blocks` | array | text boxes `{id, x, y, w, html, fs?, lh?}` — from OneNote: `fs` = letter size where none is written (18 without it), `lh` = least line height (0 = as the font has it) |
 | `images` | array | `{id, x, y, w, h, r, back, src, tpl?, keep?, lock?, name?}` — `src` is a data URL |
 | `pdfs` | array | `{id, file, name, x, y, w, pages: [[w, h], …]}` |
 | `updatedAt`, `dev` | | as above |
