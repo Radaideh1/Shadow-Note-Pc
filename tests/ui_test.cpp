@@ -705,6 +705,30 @@ int main(int argc, char **argv) {
         check(first < 1500, QString("2000 strokes open and draw in %1 ms").arg(first));
     }
 
+    // ---- the whole screen, and back to the window that was
+    {
+        QToolButton *full = nullptr;
+        for (QToolButton *b : w.findChildren<QToolButton *>()) if (b->toolTip() == "Full screen (F11)") full = b;
+        for (const bool large : {false, true}) {
+            if (large) w.showMaximized(); else w.showNormal();
+            QTest::qWait(60);
+            const QSize was = w.size();
+            view->setFocus();
+            QTest::keyClick(view, Qt::Key_F11);
+            QTest::qWait(60);
+            const bool on = w.isFullScreen() && full && full->isChecked();
+            w.hide();
+            w.showFromTray();
+            QTest::qWait(60);
+            const bool stays = w.isFullScreen();
+            QTest::keyClick(view, Qt::Key_F11);
+            QTest::qWait(60);
+            check(on && stays && !w.isFullScreen() && !full->isChecked() && w.isMaximized() == large && w.size() == was,
+                  QString("F11 fills the screen and goes back to the %1 window").arg(large ? "maximized" : "same"));
+        }
+        w.showNormal();
+    }
+
     w.hide();
     QTextStream(stdout) << (failed ? QString::number(failed) + " failed" : QString("all passed")) << Qt::endl;
     return failed ? 1 : 0;

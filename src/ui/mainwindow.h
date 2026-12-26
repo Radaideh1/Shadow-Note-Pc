@@ -24,6 +24,7 @@ public:
     MainWindow(Library *lib, SyncServer *server);
     ~MainWindow() override;
     void showFromTray();
+    void toggleFullScreen();
     /// Everything not yet on disk, now: closing, quitting, the computer shutting down.
     void saveAll();
     /// Open a PDF handed to the program (drag and drop, "Open with").

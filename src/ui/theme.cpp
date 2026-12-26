@@ -331,6 +331,7 @@ static QString iconBody(const QString &name) {
         {"finger", "<path d='M9 12V5a2 2 0 0 1 4 0v6l5 1a2 2 0 0 1 2 2.500L19 21h-8l-6-7a1.800 1.800 0 0 1 2.700-2.300z'/>"},
         {"plus", "<path d='M12 5v14M5 12h14'/>"},
         {"minus", "<path d='M5 12h14'/>"},
+        {"full", "<path d='M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7'/>"},
         {"fit", "<path d='M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5'/>"},
         {"print", "<path d='M7 9V3h10v6M7 18H4v-8h16v8h-3M7 14h10v7H7z'/>"},
         {"split", "<rect x='3' y='4' width='18' height='16' rx='2'/><path d='M12 4v16'/>"},

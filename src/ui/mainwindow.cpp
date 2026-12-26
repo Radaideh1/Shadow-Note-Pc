@@ -180,6 +180,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     }
     const QByteArray geo = Theme::get().prefs().value("window/geometry").toByteArray();
     if (!geo.isEmpty()) restoreGeometry(geo);
+    setWindowState(windowState() & ~Qt::WindowFullScreen); // it does not start without its title bar
 }
 
 MainWindow::~MainWindow() {
@@ -734,6 +735,7 @@ void MainWindow::buildRibbon() {
     row->addWidget(m_zoomLabel);
     button({}, "plus", {}, "Zoom in (Ctrl++)", [this] { view()->setZoom(view()->zoom() * 1.25); });
     button({}, "fit", "Fit", "One A4 page across (Ctrl+0)", [this] { view()->fitWidth(); });
+    button("full", "full", "Full screen", "Full screen (F11)", [this] { toggleFullScreen(); }, true);
     row->addWidget(separator());
     button({}, "print", "Print / PDF", "Print or save as PDF (Ctrl+P)", [this] { print(); });
 
@@ -1112,6 +1114,7 @@ void MainWindow::buildShortcuts() {
     key(QKeySequence("Ctrl+="), [this] { view()->setZoom(view()->zoom() * 1.25); });
     key(QKeySequence("Ctrl+-"), [this] { view()->setZoom(view()->zoom() / 1.25); });
     key(QKeySequence("Ctrl+0"), [this] { view()->fitWidth(); });
+    key(QKeySequence("F11"), [this] { toggleFullScreen(); });
     // undo and redo also work right after clicking in the columns
     auto inPanes = [this](const QKeySequence &k, std::function<void()> fn) {
         auto *s = new QShortcut(k, m_panes);
@@ -1252,9 +1255,15 @@ void MainWindow::buildTray() {
 }
 
 void MainWindow::showFromTray() {
-    showNormal();
+    setWindowState(windowState() & ~Qt::WindowMinimized); // as large as it was
+    show();
     raise();
     activateWindow();
+}
+
+// Back to what it was before: a window, or one as large as the screen.
+void MainWindow::toggleFullScreen() {
+    setWindowState(windowState() ^ Qt::WindowFullScreen);
 }
 
 void MainWindow::quit() {
@@ -1298,6 +1307,8 @@ void MainWindow::hideEvent(QHideEvent *e) {
 
 void MainWindow::changeEvent(QEvent *e) {
     if (e->type() == QEvent::WindowStateChange && isMinimized()) m_trimTimer.start();
+    if (e->type() == QEvent::WindowStateChange)
+        if (QToolButton *b = m_buttons.value("full")) b->setChecked(isFullScreen());
     QMainWindow::changeEvent(e);
 }
 
