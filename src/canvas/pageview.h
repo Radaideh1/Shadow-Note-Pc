@@ -200,6 +200,7 @@ private:
 
     // data
     void placeDate();
+    QRectF headArea() const;
     void commitTexts();
     /// The records of the pictures in a box, as its text has them now.
     void syncPictures(const QString &blockId);

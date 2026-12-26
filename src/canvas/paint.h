@@ -35,8 +35,10 @@ QRectF imageRect(const QJsonObject &o); // bounding box, rotation included
 inline bool standsInText(const QJsonObject &image) { return !image.value("in").toString().isEmpty(); }
 
 /// Rule lines (and margin) inside `area`, on a page coloured `page`. `look`: the colour a look with pictures
-/// gives to the lines of pages without a colour of their own.
-void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing, const QColor &look = {});
+/// gives to the lines of pages without a colour of their own. `head`: the place of the title, which has no lines;
+/// they start under it, where they would have been anyway. The margin line goes through it, as in OneNote.
+void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing, const QColor &look = {},
+                const QRectF &head = {});
 struct Picture; // a decoded picture or template
 /// The decoded form of a picture record, shared and held to a budget. `light`: the page is light (templates turn dark).
 /// Read in full, at once: for printing and for small copies.

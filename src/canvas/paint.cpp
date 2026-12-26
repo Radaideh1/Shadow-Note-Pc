@@ -85,7 +85,8 @@ QRectF imageRect(const QJsonObject &o) {
     return {r.center().x() - hw, r.center().y() - hh, hw * 2, hh * 2};
 }
 
-void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing, const QColor &look) {
+void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing, const QColor &look,
+                const QRectF &head) {
     const QString rule = paper.value("rule").toString("lines-college");
     const QString kind = ruleKind(rule);
     if (kind.isEmpty()) return;
@@ -105,17 +106,26 @@ void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const
     pen.setCosmetic(!printing);
     g.setPen(pen);
     const double x0 = std::floor(area.left() / sp) * sp, y0 = std::floor(area.top() / sp) * sp;
+    // the first line under the title, and where the lines beside it begin
+    const double first = head.isEmpty() ? 0 : std::ceil(head.bottom() / sp) * sp, beside = head.right();
     if (kind == "dots") {
         g.setRenderHint(QPainter::Antialiasing);
         g.setPen(Qt::NoPen);
         g.setBrush(c);
         for (double y = y0; y <= area.bottom(); y += sp)
-            for (double x = x0; x <= area.right(); x += sp) g.drawEllipse(QPointF(x, y), 1.3, 1.3);
+            for (double x = x0; x <= area.right(); x += sp)
+                if (y >= first || x > beside) g.drawEllipse(QPointF(x, y), 1.3, 1.3);
     } else {
         QList<QLineF> lines;
-        for (double y = std::max(sp, y0); y <= area.bottom(); y += sp) lines << QLineF(area.left(), y, area.right(), y);
+        for (double y = std::max(sp, y0); y <= area.bottom(); y += sp) {
+            const double from = y < first ? std::max(area.left(), beside) : area.left();
+            if (from < area.right()) lines << QLineF(from, y, area.right(), y);
+        }
         if (kind == "grid")
-            for (double x = std::max(sp, x0); x <= area.right(); x += sp) lines << QLineF(x, area.top(), x, area.bottom());
+            for (double x = std::max(sp, x0); x <= area.right(); x += sp) {
+                const double from = x <= beside ? std::max(area.top(), first) : area.top();
+                if (from < area.bottom()) lines << QLineF(x, from, x, area.bottom());
+            }
         g.drawLines(lines);
     }
     if (kind == "lines" && paper.value("margin").toBool(true) && area.left() <= 52 && area.right() >= 50) {

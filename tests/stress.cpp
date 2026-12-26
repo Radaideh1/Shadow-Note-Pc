@@ -224,7 +224,9 @@ int main(int argc, char **argv) {
                 sn::rich::load(&one, html, style);
                 const QString first = sn::rich::save(&one);
                 sn::rich::load(&two, first, style);
-                if (first == html && sn::rich::save(&two) == first) continue;
+                // raised letters in two pieces side by side are the same as in one
+                auto joined = [](QString h) { return h.remove("</sup><sup>").remove("</sub><sub>"); };
+                if (joined(first) == joined(html) && sn::rich::save(&two) == first) continue;
                 if (++changed <= 5) QTextStream(stdout) << "CHANGED after " << name << " at " << step << "\n  " << html << "\n  " << first << Qt::endl;
             }
         } else if (what < 83) { // putting things on the page and taking them off

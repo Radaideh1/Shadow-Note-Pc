@@ -284,6 +284,26 @@ int main(int argc, char **argv) {
         check(drawn(Qt::white) == QColor("#caebfd"), "lines from OneNote have their colour on the page they came with");
         const QColor dark("#1e1e1e"), line = drawn(dark);
         check(line != dark && line.lightnessF() < 0.55, "and a quiet one on a dark page: " + line.name());
+
+        // none behind the title: they start under it, and where they always were
+        for (const char *rule : {"lines-college", "grid-small", "dots"}) {
+            auto page = [&](const QRectF &head) {
+                QImage img(400, 300, QImage::Format_RGB32);
+                img.fill(Qt::white);
+                QPainter g(&img);
+                sn::paintRules(g, img.rect(), {{"rule", rule}, {"margin", false}}, Qt::white, false, {}, head);
+                return img;
+            };
+            auto blank = [](const QImage &i) {
+                for (int y = 0; y < i.height(); ++y)
+                    for (int x = 0; x < i.width(); ++x) if (i.pixelColor(x, y) != Qt::white) return false;
+                return true;
+            };
+            const QImage all = page({}), some = page({0, 0, 200, 90});
+            const QRect top(0, 0, 197, 88), under(0, 150, 400, 150), side(230, 0, 170, 300);
+            check(!blank(all.copy(top)) && blank(some.copy(top)) && all.copy(under) == some.copy(under) && all.copy(side) == some.copy(side),
+                  QString("no rules behind the title, the others stay (%1)").arg(rule));
+        }
     }
 
 #ifdef Q_OS_WIN

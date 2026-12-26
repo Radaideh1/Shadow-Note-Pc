@@ -6,6 +6,8 @@
 #include "ui/mainwindow.h"
 #include "ui/panes.h"
 #include "ui/theme.h"
+#include <QGraphicsTextItem>
+#include <QScrollBar>
 #include <QApplication>
 #include <QClipboard>
 #include <QElapsedTimer>
@@ -334,6 +336,31 @@ int main(int argc, char **argv) {
             same = same && box && box->sceneBoundingRect() == was;
         }
         check(same, "changing the ruling leaves the text where and as it was");
+        // the first line across the window, from the top of the page
+        QGraphicsTextItem *title = nullptr;
+        for (QGraphicsItem *i : view->scene()->items())
+            if (auto *t = qgraphicsitem_cast<QGraphicsTextItem *>(i); t && t->textWidth() == 700 && t->pos() == QPointF(64, 22)) title = t;
+        auto firstLine = [&] {
+            view->verticalScrollBar()->setValue(view->verticalScrollBar()->minimum());
+            view->horizontalScrollBar()->setValue(view->horizontalScrollBar()->minimum());
+            QTest::qWait(60);
+            const QImage img = view->viewport()->grab().toImage();
+            const double k = img.devicePixelRatio();
+            const int x = int(view->mapFromScene(QPointF(20, 0)).x() * k); // left of the margin line, where no words are
+            for (int y = std::max(0, int(view->mapFromScene(QPointF(0, 3)).y() * k)); y < img.height(); ++y)
+                if (img.pixel(x, y) != img.pixel(x, y ? y - 1 : 0) && y > 6) return view->mapToScene(QPoint(0, int(y / k))).y();
+            return -1.0;
+        };
+        check(title, "the page has its title");
+        if (title) {
+            const QString name = title->toPlainText();
+            const double one = firstLine();
+            title->setPlainText("A title that needs more than one line because it goes on and on, well past the end of the first and into the next");
+            const double two = firstLine();
+            check(one > 80 && one < 125 && two >= one + 25, QString("the rules start under the title and the date (%1, long title %2)").arg(one).arg(two));
+            title->setPlainText(name);
+            check(std::abs(firstLine() - one) < 1.5, "and come back up with it");
+        }
         check(sn::sheetNumber(0, 0, 6) == 1 && sn::sheetNumber(0, 1, 6) == 2 && sn::sheetNumber(1, 0, 6) == 3
                   && sn::sheetNumber(1, 1, 6) == 4 && sn::sheetNumber(0, 2, 6) == 13, "sheets are numbered 1 over 2, then 3 over 4");
     }

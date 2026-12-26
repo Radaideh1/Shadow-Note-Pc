@@ -727,7 +727,18 @@ void PageView::rebuild() {
 void PageView::placeDate() {
     if (!m_title || !m_date) return;
     const double more = m_title->document()->size().height() - QFontMetricsF(m_title->font()).height();
-    m_date->setPos(m_title->pos() + QPointF(0, 42 + std::max(0.0, std::floor(more))));
+    const QPointF at = m_title->pos() + QPointF(0, 42 + std::max(0.0, std::floor(more)));
+    if (m_date->pos() == at) return;
+    m_date->setPos(at);
+    if (m_loading) return;
+    viewport()->update(); // the lines start lower now
+    emit stateChanged();
+}
+
+// The title and the date: no rule lines there. On sheets only the first one has a title.
+QRectF PageView::headArea() const {
+    if (!m_date) return {};
+    return {0, 0, m_paper.value("a4").toBool() ? a4Cell(m_paper).width() : 1e7, m_date->sceneBoundingRect().bottom() + 6};
 }
 
 void PageView::layoutBoard(bool onlyGrow) {
@@ -2380,7 +2391,7 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     if (m_pdfPage) return;
     g->fillRect(area, paperColor());
     g->setRenderHint(QPainter::Antialiasing, false);
-    paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor());
+    paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor(), headArea());
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
         const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));
@@ -2407,7 +2418,7 @@ void PageView::paintBeyond(QPainter *g, const QRectF &r) const {
     g->save();
     g->setRenderHint(QPainter::Antialiasing, false);
     g->setTransform(viewportTransform(), true);
-    paintRules(*g, viewportTransform().inverted().mapRect(r), m_paper, paperColor(), false, k ? k->rule : QColor());
+    paintRules(*g, viewportTransform().inverted().mapRect(r), m_paper, paperColor(), false, k ? k->rule : QColor(), headArea());
     g->restore();
 }
 
