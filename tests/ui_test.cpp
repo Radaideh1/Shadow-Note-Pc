@@ -722,6 +722,10 @@ int main(int argc, char **argv) {
     {
         QToolButton *full = nullptr;
         for (QToolButton *b : w.findChildren<QToolButton *>()) if (b->toolTip() == "Full screen (F11)") full = b;
+        w.showNormal();
+        w.resize(860, 600); // Windows makes one that is wider than the screen smaller on the way back
+        w.move(30, 40);
+        QTest::qWait(60);
         for (const bool large : {false, true}) {
             if (large) w.showMaximized(); else w.showNormal();
             QTest::qWait(60);
