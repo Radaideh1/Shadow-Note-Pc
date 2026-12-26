@@ -27,7 +27,7 @@ enum Kind : quint32 {
 
 enum Prop : quint32 {
     Bold = 0x1C04, Italic = 0x1C05, Underline = 0x1C06, Strike = 0x1C07, Super = 0x1C08, Sub = 0x1C09, Font = 0x1C0A, FontSize = 0x1C0B, FontColor = 0x1C0C,
-    Highlight = 0x1C0D, BodyAlign = 0x1C13, OffsetX = 0x1C14, OffsetY = 0x1C15, NumberFormat = 0x1C1A, MaxWidth = 0x1C1B, MaxHeight = 0x1C1C, Content = 0x1C1F,
+    Highlight = 0x1C0D, IndentSteps = 0x1C12, BodyAlign = 0x1C13, OffsetX = 0x1C14, OffsetY = 0x1C15, NumberFormat = 0x1C1A, MaxWidth = 0x1C1B, MaxHeight = 0x1C1C, Content = 0x1C1F,
     Children = 0x1C20, Words = 0x1C22, ListNodes = 0x1C26, ElementRtl = 0x1C34, Picture = 0x1C3F, Background = 0x1D13, ListRestart = 0x1CB7,
     RuleShown = 0x1CD3, RuleSpacing = 0x1CD4, RuleColor = 0x1CD5, UsualWidth = 0x1CDB, CachedTitle = 0x1CF3, TitlePart = 0x1D5F, Created = 0x1D09,
     PageColor = 0x1D2A, SpacesOfSeries = 0x1D63, BordersShown = 0x1D5E, ColumnWidths = 0x1D66, FileName = 0x1D9C, RunEnds = 0x1E12, RunFormats = 0x1E13,
@@ -39,6 +39,8 @@ enum Prop : quint32 {
 };
 
 constexpr double kUnit = 48;            // OneNote measures in half inches, we in 1/96 inch
+constexpr double kIndent = 36;          // one level further in
+constexpr double kCellRoom = 7;         // what a column takes besides its width
 constexpr double kInk = 96.0 / 2540.0;  // and ink in 1/100 mm
 
 QString esc(const QString &s) { return s.toHtmlEscaped(); }
@@ -47,6 +49,13 @@ QString esc(const QString &s) { return s.toHtmlEscaped(); }
 QString colorOf(const Props &p, quint32 id) {
     const quint32 c = p.num(id, 0xFF000000);
     return c >> 24 ? QString() : QColor(int(c & 255), int(c >> 8 & 255), int(c >> 16 & 255)).name();
+}
+
+/// The fraction that begins at a byte.
+double realAt(const QByteArray &d, qsizetype at) {
+    Props one;
+    for (int k = 3; k >= 0; --k) one.all[1].n = one.all[1].n << 8 | quint8(d[at + k]);
+    return one.real(1);
 }
 
 /// Numbers of seven bits a byte, the lowest bit of each number its sign.
@@ -393,14 +402,15 @@ private:
         QString s = html;
         static const QRegularExpression marks("[\\x{FDD0}-\\x{FDEF}]+"); // where the parts of an equation begin and end
         s.replace(marks, " ");
-        s.replace(QChar(0x0B), "<br>").replace('\n', "<br>").remove('\r').replace('\t', "&nbsp;&nbsp;&nbsp;&nbsp;");
-        static const QRegularExpression many(" (?= )|^ | $");
+        s.replace("\r\n", "\n").replace('\r', '\n').replace(QChar(0x0B), "<br>").replace('\n', "<br>").replace('\t', "&nbsp;&nbsp;&nbsp;&nbsp;");
+        static const QRegularExpression many(" (?= )|^ |(?<=<br>) | $");
         return s.replace(many, "&nbsp;");
     }
 
     /// The runs of a paragraph as our HTML. `size` is given the size of its letters.
     QString runs(const Props &p, int *size) {
-        const QString words = rawWords(p);
+        QString words = rawWords(p);
+        while (words.endsWith('\r') || words.endsWith('\n') || words.endsWith(QChar(0x0B))) words.chop(1); // OneNote shows no line for it
         Look usual;
         for (const Id &id : p.ids(ParagraphStyle))
             if (const Object *s = m->at(id)) usual.take(s->props);
@@ -442,6 +452,15 @@ private:
         return html;
     }
 
+    static bool latinOnly(const QString &s) {
+        bool letters = false;
+        for (const QChar c : s) {
+            if (c.direction() == QChar::DirR || c.direction() == QChar::DirAL) return false;
+            letters |= c.direction() == QChar::DirL;
+        }
+        return letters;
+    }
+
     static QString directionOf(const Props &element, const Props &text) {
         if (text.has(ReadsRtl)) return text.on(ReadsRtl) ? "rtl" : "ltr";
         if (element.has(ElementRtl)) return element.on(ElementRtl) ? "rtl" : "ltr";
@@ -475,13 +494,18 @@ private:
                     l.dir = o->props.has(ReadsRtl) || e->props.has(ElementRtl) ? directionOf(e->props, o->props) : l.dir;
                     const quint32 align = o->props.num(ParagraphAlign, 0);
                     l.align = align == 1 ? "center" : align == 2 ? "right" : QString();
+                    // Latin alone reads from the left even in a right-to-left line: f() and not ()f
+                    if (l.dir == "rtl" && latinOnly(plainWords(o->props))) {
+                        l.dir = "ltr";
+                        if (l.align.isEmpty()) l.align = "right";
+                    }
                     l.html = tags(o->props) + (first ? mark : QString()) + runs(o->props, &size);
                     l.list = first ? list : QString();
                     sizes[size] += 1 + int(rawWords(o->props).size());
                     out << l;
                 } else if (o->kind == ImageNode) { l.what = Line::Image; out << l; }
                 else if (o->kind == InkNode) { l.what = Line::Ink; out << l; }
-                else if (o->kind == TableNode) { l.what = Line::Table; out << l; }
+                else if (o->kind == TableNode) { l.what = Line::Table; l.html = table(*o, level, sizes); out << l; }
                 else if (o->kind == FileNode) {
                     const QString name = o->props.text(FileName);
                     lost("the attached file \"" + name + "\" (its name is on the page)");
@@ -560,24 +584,39 @@ private:
         return lines(words);
     }
 
-    QString table(const Object &t, bool rtl, double *width, QHash<int, int> &sizes) {
+    /// How the first paragraph in it is aligned: 0 left, 1 in the middle, 2 right.
+    int placeOf(const Object &o, int depth = 0) const {
+        if (o.kind == TextNode) return int(o.props.num(ParagraphAlign));
+        if (depth > 8) return 0;
+        for (const quint32 list : {quint32(Children), quint32(Content)})
+            for (const Id &id : o.props.ids(list))
+                if (const Object *in = m->at(id)) return placeOf(*in, depth + 1);
+        return 0;
+    }
+
+    QString table(const Object &t, int level, QHash<int, int> &sizes) {
         const Props &p = t.props;
-        rtl = l_rtl(p, rtl);
+        const bool rtl = p.on(ElementRtl); // its own word for it: a table on a right-to-left line may still begin at the left
         QList<double> w;
         const QByteArray d = p.data(ColumnWidths);
         for (qsizetype i = 1; i + 4 <= d.size(); i += 4) {
-            quint32 bits = 0;
-            for (int k = 3; k >= 0; --k) bits = bits << 8 | quint8(d[i + k]);
-            Props one;
-            one.all[1].n = bits;
-            w << std::max(4.0, one.real(1) * kUnit);
+            w << std::clamp(realAt(d, i) * kUnit, 4.0, 5000.0);
         }
         double sum = 0;
         for (double x : std::as_const(w)) sum += x;
-        *width = sum;
         QString html = "<table";
         if (rtl) html += " dir=\"rtl\"";
-        if (p.has(BordersShown) && !p.on(BordersShown)) html += " data-id=\"x-nb\"";
+        QStringList kind;
+        if (p.has(BordersShown) && !p.on(BordersShown)) kind << "nb";
+        if (sum > 0) {
+            kind << QString("t%1").arg(int(std::round(sum + w.size() * kCellRoom)));
+            // it stands where the words in its first cell stand
+            const int place = placeOf(t);
+            if (place == 1) kind << "mc";
+            else if (place == 2) kind << "mr";
+            else if (level > 0) kind << QString("i%1").arg(int(level * kIndent));
+        }
+        if (!kind.isEmpty()) html += " data-id=\"x-" + kind.join('-') + '"';
         html += "><tbody>";
         for (const Id &r : p.ids(Children)) {
             const Object *row = m->at(r);
@@ -600,14 +639,23 @@ private:
 
     /// Lines of text as our HTML: lists where they are lists, and room in front of what stands further in.
     static QString lines(const QList<Line> &all) {
+        static const QString kStep("<span style=\"font-size:15px;font-family:'Calibri'\">%1</span>"); // eleven of these are one level
         QString out;
         QList<QPair<int, QString>> open;
         auto close = [&](int level) { while (!open.isEmpty() && open.last().first > level) out += "</" + open.takeLast().second + '>'; };
-        for (const Line &l : all) {
+        for (qsizetype i = 0; i < all.size(); ++i) {
+            const Line &l = all[i];
+            // Qt gives an empty line next to a table no room; one with a space in it is a line
+            const bool beside = (i > 0 && all[i - 1].what == Line::Table) || (i + 1 < all.size() && all[i + 1].what == Line::Table);
             const QString attrs = " dir=\"" + l.dir + '"' + (l.align.isEmpty() ? QString() : " style=\"text-align:" + l.align + '"');
+            if (l.what == Line::Table) {
+                close(-1);
+                out += l.html;
+                continue;
+            }
             if (l.list.isEmpty()) {
                 close(-1);
-                out += "<div" + attrs + '>' + QString("&nbsp;").repeated(std::min(l.level, 12) * 8) + l.html + "</div>";
+                out += "<div" + attrs + '>' + (l.level ? kStep.arg(QString("&nbsp;").repeated(std::min(l.level, 12) * 11)) : QString()) + (beside ? QString(l.html).replace("><br></", ">&nbsp;</") : l.html) + "</div>";
                 continue;
             }
             close(l.level);
@@ -632,6 +680,12 @@ private:
         bool any = false;
         for (const Line &l : std::as_const(all)) any |= l.what != Line::Text || !rawWords(l.object->props).trimmed().isEmpty();
         if (!any) return; // clicked on and left empty
+        // the frame stands at its place, and what is in it a little further in
+        double inset = 0.5 * kUnit;
+        if (const QByteArray d = o.props.data(IndentSteps); d.size() >= 8) inset = std::clamp(realAt(d, 4) * kUnit, 0.0, 200.0);
+        // measured against OneNote itself: the words begin this much further in than the frame's own steps say
+        x += inset + 12;
+        y += 5;
         int size = 15, votes = 0;
         for (auto it = sizes.begin(); it != sizes.end(); ++it) if (it.value() > votes) { votes = it.value(); size = it.key(); }
         const double width = std::max(60.0, o.props.real(MaxWidth, 13) * kUnit);
@@ -644,20 +698,18 @@ private:
         };
         auto flush = [&] { if (!words.isEmpty()) put(lines(words), width, x); words.clear(); };
         for (const Line &l : std::as_const(all)) {
-            if (l.what == Line::Text) { words << l; continue; }
+            if (l.what == Line::Text || l.what == Line::Table) { words << l; continue; }
             flush();
-            const double at = x + l.level * 0.75 * kUnit;
+            double at = x + l.level * kIndent;
             if (l.what == Line::Image) {
+                const quint32 place = l.object->props.num(ParagraphAlign);
+                if (place == 1 || place == 2) at = std::max(at, x + (width - imageSize(*l.object).width()) / (place == 1 ? 2 : 1));
                 y += image(*l.object, at, y).height();
-            } else if (l.what == Line::Ink) {
+            } else {
                 const qsizetype from = m_strokes.size();
                 const QRectF box = ink(*l.object, 0, 0);
                 for (qsizetype i = from; i < m_strokes.size(); ++i) m_strokes[i].translate(at - box.left(), y - box.top());
                 y += box.height();
-            } else {
-                double w = 0;
-                const QString html = table(*l.object, l.dir == "rtl", &w, sizes);
-                put(html, w > 0 ? w : width, at);
             }
         }
         flush();

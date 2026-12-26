@@ -58,7 +58,8 @@ Several spaces in a row, and spaces at the ends of a line, are written with `&nb
 
 Tables are `<table dir="rtl">` (first column at the right) or without `dir`, with `<th>` for header cells. The web version keeps
 only `data-id`, `dir`, `colspan` and colours, so what it would drop is written in `data-id` as well: `x-nb` on a table hides its
-borders; on a cell `x-` is followed by `ac`/`al`/`ar` (alignment), `rN` (rowspan) and `wN` (width in percent), joined by `-`.
+borders, `x-tN` gives it a width of N pixels instead of the whole box, with `mc`/`mr` (in the middle, at the right) and `iN` (N pixels
+further in), as in `x-nb-t599-mc`; on a cell `x-` is followed by `ac`/`al`/`ar` (alignment), `rN` (rowspan) and `wN` (width in percent), joined by `-`.
 
 ## Files
 Binary files (PDFs) have `{id, name, type, size}` and their bytes. A doc refers to them by `id`.

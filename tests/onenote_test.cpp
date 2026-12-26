@@ -1,8 +1,10 @@
 // Reads OneNote files: damaged ones must be refused quietly, and a real one can be looked at.
 //   onenote_test                      the checks
 //   onenote_test <file.one> [out.png page zoom x y] what is in it, and a picture of its first page
+#include "canvas/ink.h"
 #include "canvas/onenote.h"
 #include "canvas/pageview.h"
+#include "canvas/richtext.h"
 #include "core/library.h"
 #include "sync/syncserver.h"
 #include "ui/mainwindow.h"
@@ -136,11 +138,12 @@ static QList<Maker::Obj> samplePage() {
     lines << paragraph("lettered", {M::many(0x1C26, {17})});
     const QString link = QChar(0xFDDF) + QString("HYPERLINK \"https://example.com/a\"");
     lines << paragraph(link + "a link", {}, {M::data(0x1E12, M::le(quint64(link.size()), 4)), M::many(0x1E13, {13, 14})});
+    lines << paragraph("one\rtwo\r  three\r");
     QList<int> rows;
     for (int r = 0; r < 2; ++r) {
         QList<int> cells;
         for (int c = 0; c < 2; ++c) {
-            const int p = paragraph(QString("r%1c%2").arg(r).arg(c)), id = next++;
+            const int p = paragraph(QString("r%1c%2()").arg(r).arg(c), {M::yes(0x1C34)}, {M::yes(0x3476), M::byte(0x3477, 1)}), id = next++;
             QList<M::Prop> props{M::many(0x1C20, {p})};
             if (r == 0) props << M::num(0x1E26, 0x0000FF00);
             o << M::Obj{id, 0x00060024, props};
@@ -152,7 +155,7 @@ static QList<Maker::Obj> samplePage() {
     }
     const int table = next++, holder = next++;
     o << M::Obj{table, 0x00060022, {M::many(0x1C20, rows), M::yes(0x1D5E), M::data(0x1D66, widths)}};
-    o << M::Obj{holder, 0x0006000D, {M::many(0x1C1F, {table})}};
+    o << M::Obj{holder, 0x0006000D, {M::many(0x1C1F, {table}), M::yes(0x1C34)}};
     lines << holder << paragraph("after the table");
     o << M::Obj{2, 0x0006000C, {M::many(0x1C20, lines), M::real(0x1C14, 2), M::real(0x1C15, 3), M::real(0x1C1B, 10)}};
     return o;
@@ -201,6 +204,21 @@ int main(int argc, char **argv) {
         for (const auto &p : pages)
             out << "strokes " << p.strokes.size() << " images " << p.images.size() << " boxes " << p.blocks.size() << " paper "
                 << QString::fromUtf8(QJsonDocument(p.paper).toJson(QJsonDocument::Compact)) << " lost " << p.lost.join("; ") << Qt::endl;
+        for (const auto &p : pages) { // where things are, and how much room they take
+            for (const auto &b : p.blocks) {
+                const auto o = b.toObject();
+                QTextDocument doc;
+                sn::rich::Style st;
+                st.ink = Qt::black;
+                sn::rich::load(&doc, o.value("html").toString(), sn::ownStyle(o, st));
+                doc.setTextWidth(o.value("w").toDouble());
+                out << "box " << o.value("x").toDouble() << ' ' << o.value("y").toDouble() << ' ' << o.value("w").toDouble() << " x " << doc.size().height() << Qt::endl;
+            }
+            for (int i = 0; i < std::min<int>(3, int(p.strokes.size())); ++i) {
+                const QRectF r = sn::Stroke::fromJson(p.strokes.at(i).toObject()).box;
+                out << "stroke " << r.x() << ' ' << r.y() << ' ' << r.width() << " x " << r.height() << Qt::endl;
+            }
+        }
         if (argc > 2 && !pages.isEmpty()) {
             sn::Library lib;
             lib.setDevice("test");
@@ -239,10 +257,12 @@ int main(int argc, char **argv) {
         static const QRegularExpression ids(" data-id=\"b[^\"]*\"| data-id=\"(?!x-)[^\"]*\"");
         html.remove(ids);
         auto has = [&](const char *what) { check(html.contains(QString::fromUtf8(what)), QString("there is ") + QString::fromUtf8(what)); };
-        check(p.blocks.size() == 3 && p.lost.isEmpty(), "words, table, words");
-        const auto a = p.blocks.at(0).toObject(), b = p.blocks.at(1).toObject(), c = p.blocks.at(2).toObject();
-        check(a.value("x") == 96 && a.value("y") == 144 && a.value("w") == 480, "the box is where it was");
-        check(b.value("w") == 288 && b.value("y").toDouble() > 144 + 7 * 17 && c.value("y").toDouble() > b.value("y").toDouble() + 40, "one below the other");
+        check(p.blocks.size() == 1 && p.lost.isEmpty(), "one box, the table in it");
+        const auto a = p.blocks.at(0).toObject();
+        check(a.value("x") == 132 && a.value("y") == 149 && a.value("w") == 480, "the box is where it was");
+        has("<table data-id=\"x-t302-mc\">"); // on a right-to-left line, but itself from the left
+        has("one<br>two<br>&nbsp;&nbsp;three");
+        has("<td dir=\"ltr\" style=\"text-align:center");
         check(p.paper.value("bg") == "#ffffcc", "the page keeps its colour");
         has("<b><span style=\"color:#ff0000;font-size:15px;font-family:'Calibri'\">Red</span></b>");
         has("<div dir=\"rtl\">");
@@ -287,7 +307,7 @@ int main(int argc, char **argv) {
         check(texts == 1, "the words are on the page");
         view->save();
         const auto blocks = lib.doc(id).value("blocks").toArray();
-        check(blocks.size() == 3 && blocks.at(0).toObject().value("html").toString().contains("More")
+        check(blocks.size() == 1 && blocks.at(0).toObject().value("html").toString().contains("More")
               && blocks.at(0).toObject().value("html").toString().contains("font-size:15px"), "an edited box still says its size");
     }
     check(spoil(good, 5, 1) > 50, "damaged files do no harm");

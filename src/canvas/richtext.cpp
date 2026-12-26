@@ -567,7 +567,17 @@ struct Builder {
         split = false;
         QTextTable *t = tbl::create(c, count, cols, right, st);
         QTextTableFormat tf = t->format();
-        if (n.attr.value("data-id") == "x-nb") tf.setProperty(TablePlainProp, true);
+        if (const QString code = n.attr.value("data-id"); !pasting && code.startsWith("x-"))
+            for (const QString &part : code.mid(2).split('-')) {
+                if (part == "nb") tf.setProperty(TablePlainProp, true);
+                else if (part == "mc") tf.setAlignment(Qt::AlignHCenter);
+                else if (part == "mr") tf.setAlignment(Qt::AlignRight);
+                else if (part.startsWith('i')) tf.setLeftMargin(std::clamp(part.mid(1).toInt(), 0, 2000));
+                else if (const int w = part.startsWith('t') ? part.mid(1).toInt() : 0; w >= 10 && w <= 20000) {
+                    tf.setWidth(QTextLength(QTextLength::FixedLength, w)); // a table with a width of its own is a tighter one, from OneNote
+                    tf.setCellPadding(3);
+                }
+            }
         QList<double> widths(cols, 0.0);
         for (const Cell &k : cells)
             if (k.row == 0 && k.width > 0)
@@ -864,7 +874,15 @@ static QString tableOut(QTextTable *t, int baseSize, QSet<QString> &ids) {
     const QTextTableFormat tf = t->format();
     QString out = "<table";
     if (right) out += " dir=\"rtl\"";
-    if (tf.boolProperty(TablePlainProp)) out += " data-id=\"x-nb\"";
+    QStringList kind;
+    if (tf.boolProperty(TablePlainProp)) kind << "nb";
+    if (tf.width().type() == QTextLength::FixedLength) {
+        kind << QString("t%1").arg(int(std::round(tf.width().rawValue())));
+        if (tf.alignment() & Qt::AlignHCenter) kind << "mc";
+        else if (tf.alignment() & Qt::AlignRight) kind << "mr";
+        if (tf.leftMargin() > 0) kind << QString("i%1").arg(int(tf.leftMargin()));
+    }
+    if (!kind.isEmpty()) out += " data-id=\"x-" + kind.join('-') + '"';
     out += "><tbody>";
     const auto widths = tf.columnWidthConstraints();
     const int cols = t->columns();

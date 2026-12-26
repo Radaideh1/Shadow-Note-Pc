@@ -376,6 +376,7 @@ bool arrow(QTextCursor &c, bool toRight) {
 QList<double> edges(const QTextTable *t) {
     const auto *layout = t->document()->documentLayout();
     const int cols = t->columns();
+    const double pad = t->format().cellPadding();
     QList<double> x(cols + 1, -1);
     for (int r = 0; r < t->rows() && x.contains(-1); ++r)
         for (int k = 0; k < cols; ++k) {
@@ -383,8 +384,8 @@ QList<double> edges(const QTextTable *t) {
             if (cell.row() != r || cell.column() != k) continue;
             const QTextBlock b = cell.firstCursorPosition().block();
             const QRectF box = layout->blockBoundingRect(b);
-            if (x[k] < 0) x[k] = box.left() - b.blockFormat().leftMargin() - kPadding;
-            if (k + cell.columnSpan() == cols && x[cols] < 0) x[cols] = box.right() + kPadding;
+            if (x[k] < 0) x[k] = box.left() - b.blockFormat().leftMargin() - pad;
+            if (k + cell.columnSpan() == cols && x[cols] < 0) x[cols] = box.right() + pad;
         }
     return x.contains(-1) ? QList<double>() : x;
 }
@@ -400,7 +401,7 @@ int edgeAt(const QTextDocument *doc, QPointF at, double reach, QTextTable **tabl
         auto *t = qobject_cast<QTextTable *>(f);
         if (!t) continue;
         const auto *layout = doc->documentLayout();
-        const double top = layout->blockBoundingRect(t->firstCursorPosition().block()).top() - kPadding;
+        const double top = layout->blockBoundingRect(t->firstCursorPosition().block()).top() - t->format().cellPadding();
         const double bottom = layout->frameBoundingRect(t).height() + top;
         if (at.y() < top || at.y() > bottom) continue;
         const QList<double> x = edges(t);
