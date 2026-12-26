@@ -6,6 +6,9 @@
 // table they have no word for (joined rows, widths, hidden borders) are repeated in its data-id.
 #pragma once
 #include <QColor>
+#include <QHash>
+#include <QJsonObject>
+#include <QRectF>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <functional>
@@ -31,10 +34,14 @@ enum Prop {
     TableRtlProp,   // first column on the right (table)
     TablePlainProp, // borders hidden (table)
     HeadProp,    // <th> (cell)
-    ShadeProp    // the chosen shading (cell)
+    ShadeProp,   // the chosen shading (cell)
+    PictureProp, // the id of a picture in the text
+    PictureWidthProp,
+    PictureHeightProp
 };
 
 constexpr int MathObject = QTextFormat::UserObject + 1;
+constexpr int PictureObject = QTextFormat::UserObject + 2;
 
 struct Style {
     QColor ink;
@@ -44,13 +51,30 @@ struct Style {
     double lineHeight = 28;
 };
 
+/// The least height of a line; 0: as high as its letters.
+void setLineHeight(QTextBlockFormat &format, double least);
 void load(QTextDocument *doc, const QString &html, const Style &style);
 /// Lines without an id get one.
 QString save(QTextDocument *doc);
 /// The selected part, in the stored form.
 QString selected(const QTextCursor &cursor);
-/// The same, for other programs: tables with visible borders.
-QString forClipboard(QString html);
+/// The same, for other programs: tables with visible borders, pictures with their data (`pictures`: id and "data:" address).
+QString forClipboard(QString html, const QHash<QString, QString> &pictures = {});
+
+/// A picture in the text, and where it stands in the document (empty before there is a layout).
+struct TextPicture { QString id; QRectF rect; };
+QList<TextPicture> pictures(const QTextDocument *doc);
+/// Hand a document the data of a picture its text names: a record as on the page, with "id" and "src".
+void givePicture(QTextDocument *doc, const QJsonObject &picture);
+/// The record given for it, empty when there is none.
+QJsonObject pictureOf(const QTextDocument *doc, const QString &id);
+/// Pictures are read as sharp as the screen needs; `ready` is called when a sharper one has arrived.
+void showPictures(QTextDocument *doc, const std::function<void()> &ready);
+void dropPictures(const QTextDocument *doc);
+/// The HTML that puts one in the text.
+QString pictureHtml(const QString &id, double width, double height);
+/// Whether stored HTML names this picture.
+bool namesPicture(const QString &html, const QString &id);
 /// The words of the selection; cells are parted by tabs, formulas are given as LaTeX.
 QString selectedText(const QTextCursor &cursor);
 /// Put stored HTML at the cursor, as new lines of its own document.

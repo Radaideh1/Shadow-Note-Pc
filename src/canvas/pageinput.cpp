@@ -147,7 +147,7 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
         QRectF hover;
         if (m_tools->tool == Tool::Type && !m_readOnly && m_act == Act::None) {
             for (const QJsonObject &o : std::as_const(m_data.images))
-                if (imageRect(o).contains(s) && !o.value("lock").toInt()) { hover = imageRect(o); shape = Qt::SizeAllCursor; }
+                if (!standsInText(o) && imageRect(o).contains(s) && !o.value("lock").toInt()) { hover = imageRect(o); shape = Qt::SizeAllCursor; }
             const double ring = 10 / zoom();
             for (TextBox *t : std::as_const(m_boxes)) {
                 const QRectF r = t->sceneBoundingRect();
@@ -376,7 +376,7 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
         // pictures, topmost first
         for (int i = int(m_data.images.size()) - 1; i >= 0; --i) {
             const QJsonObject &o = m_data.images[i];
-            if (!imageRect(o).contains(s)) continue;
+            if (standsInText(o) || !imageRect(o).contains(s)) continue;
             clearSelection();
             m_scene.clearFocus();
             m_selImage = o.value("id").toString();
@@ -828,7 +828,7 @@ void PageView::selectInside(const QPolygonF &poly, bool rect) {
     for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it)
         if (inside(it.value()->sceneBoundingRect().center())) m_selBlocks.insert(it.key());
     for (const QJsonObject &o : std::as_const(m_data.images))
-        if (!o.value("lock").toInt() && inside(imageRect(o).center())) m_selImages.insert(o.value("id").toString());
+        if (!standsInText(o) && !o.value("lock").toInt() && inside(imageRect(o).center())) m_selImages.insert(o.value("id").toString());
     if (!m_selStrokes.isEmpty()) inkChanged();
     updateBars();
     viewport()->update();
@@ -861,11 +861,15 @@ QRectF PageView::selectionRect() const {
 void PageView::copySelection() {
     commitTexts();
     QJsonArray strokes, blocks, images;
+    QSet<QString> taken; // with the pictures in their words
     for (int i : std::as_const(m_selStrokes)) strokes << m_data.strokes[i].toJson();
     for (const QJsonObject &b : std::as_const(m_data.blocks))
-        if (m_selBlocks.contains(b.value("id").toString()) || m_selBlock == b.value("id").toString()) blocks << b;
+        if (m_selBlocks.contains(b.value("id").toString()) || m_selBlock == b.value("id").toString()) {
+            blocks << b;
+            taken.insert(b.value("id").toString());
+        }
     for (const QJsonObject &o : std::as_const(m_data.images))
-        if (m_selImages.contains(o.value("id").toString()) || m_selImage == o.value("id").toString()) images << o;
+        if (m_selImages.contains(o.value("id").toString()) || m_selImage == o.value("id").toString() || taken.contains(o.value("in").toString())) images << o;
     if (strokes.isEmpty() && blocks.isEmpty() && images.isEmpty()) return;
     auto *m = new QMimeData;
     m->setData("application/x-shadownote",
@@ -925,7 +929,7 @@ void PageView::deleteSelection() {
     std::sort(strokes.begin(), strokes.end(), std::greater<int>());
     for (int i : strokes) m_data.strokes.removeAt(i);
     m_data.blocks.removeIf([&](const QJsonObject &o) { return blocks.contains(o.value("id").toString()); });
-    m_data.images.removeIf([&](const QJsonObject &o) { return images.contains(o.value("id").toString()); });
+    m_data.images.removeIf([&](const QJsonObject &o) { return images.contains(o.value("id").toString()) || blocks.contains(o.value("in").toString()); });
     m_selStrokes.clear();
     markDirty();
     rebuild();

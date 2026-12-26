@@ -188,7 +188,11 @@ private:
     void inkChanged(const QRectF &area = {});
 
     // data
+    void placeDate();
     void commitTexts();
+    /// The records of the pictures in a box, as its text has them now.
+    void syncPictures(const QString &blockId);
+    void lookPictures(TextBox *t, QTextDocument *doc);
     void markDirty();
     void pushUndo();             // before a change
     void keepForUndo();

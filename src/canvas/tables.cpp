@@ -24,7 +24,7 @@ QTextTable *create(QTextCursor &c, int rows, int columns, bool right, const rich
     QTextBlockFormat bf;
     bf.setProperty(rich::TagProp, "div");
     bf.setProperty(rich::DirProp, "auto");
-    bf.setLineHeight(st.lineHeight, QTextBlockFormat::MinimumHeight);
+    rich::setLineHeight(bf, st.lineHeight);
     QTextCharFormat cf;
     cf.setProperty(QTextFormat::FontPixelSize, st.size);
     for (QTextBlock b = t->firstCursorPosition().block(); b.isValid() && b.position() <= t->lastPosition(); b = b.next()) {

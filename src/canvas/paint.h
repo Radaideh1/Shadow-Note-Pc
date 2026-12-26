@@ -31,6 +31,8 @@ struct PdfRect { QString file; int index; QRectF rect; QSizeF points; };
 QList<PdfRect> pdfRects(const QList<QJsonObject> &pdfs, bool pdfPage);
 QRectF blockRect(const QJsonObject &b, double height = 60);
 QRectF imageRect(const QJsonObject &o); // bounding box, rotation included
+/// A picture that stands in the words of a text box ("in" names the box): the text draws it, and moves it.
+inline bool standsInText(const QJsonObject &image) { return !image.value("in").toString().isEmpty(); }
 
 /// Rule lines (and margin) inside `area`.
 void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, bool printing);

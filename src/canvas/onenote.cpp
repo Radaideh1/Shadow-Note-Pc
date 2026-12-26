@@ -27,14 +27,14 @@ enum Kind : quint32 {
 
 enum Prop : quint32 {
     Bold = 0x1C04, Italic = 0x1C05, Underline = 0x1C06, Strike = 0x1C07, Super = 0x1C08, Sub = 0x1C09, Font = 0x1C0A, FontSize = 0x1C0B, FontColor = 0x1C0C,
-    Highlight = 0x1C0D, IndentSteps = 0x1C12, BodyAlign = 0x1C13, OffsetX = 0x1C14, OffsetY = 0x1C15, NumberFormat = 0x1C1A, MaxWidth = 0x1C1B, MaxHeight = 0x1C1C, Content = 0x1C1F,
+    Highlight = 0x1C0D, BodyAlign = 0x1C13, OffsetX = 0x1C14, OffsetY = 0x1C15, NumberFormat = 0x1C1A, MaxWidth = 0x1C1B, MaxHeight = 0x1C1C, Content = 0x1C1F,
     Children = 0x1C20, Words = 0x1C22, ListNodes = 0x1C26, ElementRtl = 0x1C34, Picture = 0x1C3F, Background = 0x1D13, ListRestart = 0x1CB7,
     RuleShown = 0x1CD3, RuleSpacing = 0x1CD4, RuleColor = 0x1CD5, UsualWidth = 0x1CDB, CachedTitle = 0x1CF3, TitlePart = 0x1D5F, Created = 0x1D09,
     PageColor = 0x1D2A, SpacesOfSeries = 0x1D63, BordersShown = 0x1D5E, ColumnWidths = 0x1D66, FileName = 0x1D9C, RunEnds = 0x1E12, RunFormats = 0x1E13,
     IsLink = 0x1E14, Hidden = 0x1E16, LinkUrl = 0x1E20, CellColor = 0x1E26, InkScaleX = 0x1C46, InkScaleY = 0x1C47, ParagraphStyle = 0x342C,
     ReadsRtl = 0x3476, ParagraphAlign = 0x3477, AsciiWords = 0x3498, TagStates = 0x3489, TagDefinition = 0x3488, TagShape = 0x3464, TagStatus = 0x3470,
     TagHighlight = 0x3465, PictureWidth = 0x34CD, PictureHeight = 0x34CE, IsMath = 0x3401, RuleGroups = 0x352C, RuleAngle = 0x352E, RuleLines = 0x352F,
-    RuleGap = 0x3530, InkData = 0x3415, InkStrokes = 0x3416, InkPen = 0x3409, InkDimensions = 0x340A, InkPath = 0x340B, PenHeight = 0x340C, PenWidth = 0x340D,
+    AlignInParent = 0x1C84, AlignSelf = 0x1C3E, RuleGap = 0x3530, InkData = 0x3415, InkStrokes = 0x3416, InkPen = 0x3409, InkDimensions = 0x340A, InkPath = 0x340B, PenHeight = 0x340C, PenWidth = 0x340D,
     PenColor = 0x340F, NoPressure = 0x3411, RasterOp = 0x3413
 };
 
@@ -77,7 +77,7 @@ QList<qint64> numbers(const QByteArray &d) {
 
 /// One line of text, or something that stands between lines.
 struct Line {
-    enum What { Text, Image, Ink, Table } what = Text;
+    enum What { Text, Table } what = Text; // a picture is a line of text too
     int level = 0;
     QString html;              // of a line of text
     QString list;              // "ul", "ol" or nothing
@@ -109,8 +109,18 @@ private:
     Page m_page;
     QList<Stroke> m_strokes;
     QList<QJsonObject> m_images;
-    struct Block { double x, y, w, h; QString html; int size; };
+    struct Block {
+        double x, y, w, h;
+        QString html;
+        int size;
+        QString id = newId();
+        QList<QJsonObject> pictures = {}; // that stand in its words
+        struct Drawing { QString room; qsizetype from, to; QPointF corner; };
+        QList<Drawing> drawings = {}; // ink in its words: the strokes, and what keeps room for them
+    };
     QList<Block> m_blocks;
+    QList<QJsonObject> m_inText; // the pictures of the box being read
+    QList<Block::Drawing> m_inkInText;
     int m_depth = 0;
 
     void lost(const QString &what) { if (!m_page.lost.contains(what)) m_page.lost << what; }
@@ -172,15 +182,38 @@ private:
 
     void onPage(const Object *o) {
         if (!o) return;
-        const double x = o->props.real(OffsetX) * kUnit, y = o->props.real(OffsetY) * kUnit;
+        const double x = o->props.real(OffsetX) * kUnit, y = o->props.real(OffsetY) * kUnit; // of its left side, or another: see leftOf()
         switch (o->kind) {
         case OutlineNode: outline(*o, x, y); break;
-        case ImageNode: image(*o, x, y); break;
+        case ImageNode:
+            if (QJsonObject i = image(*o); !i.isEmpty()) {
+                i.insert("x", leftOf(*o, x, i.value("w").toDouble()));
+                i.insert("y", y);
+                if (o->props.on(Background)) { i.insert("back", 1); i.insert("lock", 1); }
+                m_images << i;
+            }
+            break;
         case InkNode: ink(*o, 0, 0); break;
         case FileNode: attachment(*o, x, y); break;
         case TitleNode: title(o); break;
         default: break;
         }
+    }
+
+    /// The place written for a thing on the page is that of its left side, its middle or its right side.
+    /// What was written from the right to the left is held by its right side.
+    static double leftOf(const Object &o, double x, double width) {
+        switch (o.props.num(AlignInParent) & 7) {
+        case 2: return x - width / 2;
+        case 3: return x - width;
+        default: return x;
+        }
+    }
+
+    /// Where a picture or table stands on its line.
+    static QString sideOf(const Object &o) {
+        const quint32 side = (o.props.has(AlignSelf) ? o.props.num(AlignSelf) : o.props.num(AlignInParent)) & 7;
+        return side == 2 ? "center" : side == 3 ? "right" : QString();
     }
 
     static QSizeF imageSize(const Object &o) {
@@ -192,8 +225,8 @@ private:
         return {w, h};
     }
 
-    /// Its size on the page, empty when it could not be read.
-    QSizeF image(const Object &o, double x, double y) {
+    /// The picture as we keep it, without a place; empty when it could not be read.
+    QJsonObject image(const Object &o) {
         QByteArray bytes;
         QString ext;
         for (const Id &id : o.props.ids(Picture))
@@ -217,11 +250,8 @@ private:
             if (img.isNull()) { lost("a damaged picture"); return {}; }
             s = img.size();
         }
-        QJsonObject i{{"id", newId()}, {"x", x}, {"y", y}, {"w", std::round(s.width() * 10) / 10}, {"h", std::round(s.height() * 10) / 10}, {"r", 0},
-                      {"src", "data:image/" + mime + ";base64," + QString::fromLatin1(bytes.toBase64())}};
-        if (o.props.on(Background)) { i.insert("back", 1); i.insert("lock", 1); }
-        m_images << i;
-        return s;
+        return {{"id", newId()}, {"w", std::round(s.width() * 10) / 10}, {"h", std::round(s.height() * 10) / 10}, {"r", 0},
+                {"src", "data:image/" + mime + ";base64," + QString::fromLatin1(bytes.toBase64())}};
     }
 
     void attachment(const Object &o, double x, double y) {
@@ -447,7 +477,10 @@ private:
             if (!isLink) url.clear();
             html += one;
         }
-        if (html.isEmpty()) html = usual.dress("<br>", false);
+        if (html.isEmpty()) { // an empty line is as high as what would be written on it
+            if (const Object *f = formats.isEmpty() ? nullptr : m->at(formats.first()); f && words.isEmpty()) usual.take(f->props);
+            html = usual.dress("<br>", false);
+        }
         *size = most ? most : usual.size;
         return html;
     }
@@ -480,7 +513,11 @@ private:
             QString list, mark;
             for (const Id &n : e->props.ids(ListNodes))
                 if (const Object *number = m->at(n)) numbering(number->props, level, &list, &mark);
-            if (e->props.ids(ListNodes).isEmpty()) m_numbers.remove(level);
+            if (e->props.ids(ListNodes).isEmpty()) {
+                m_plainList[level] = false; // the count goes on after an empty line, but as a list of its own
+                for (const Id &c : e->props.ids(Content))
+                    if (const Object *o = m->at(c); o && (o->kind != TextNode || !rawWords(o->props).trimmed().isEmpty())) m_numbers.remove(level);
+            }
             bool first = true;
             for (const Id &c : e->props.ids(Content)) {
                 const Object *o = m->at(c);
@@ -503,8 +540,24 @@ private:
                     l.list = first ? list : QString();
                     sizes[size] += 1 + int(rawWords(o->props).size());
                     out << l;
-                } else if (o->kind == ImageNode) { l.what = Line::Image; out << l; }
-                else if (o->kind == InkNode) { l.what = Line::Ink; out << l; }
+                } else if (o->kind == ImageNode) {
+                    if (const QJsonObject i = image(*o); !i.isEmpty()) {
+                        m_inText << i;
+                        l.align = sideOf(*o);
+                        l.html = (first ? mark : QString()) + rich::pictureHtml(i.value("id").toString(), i.value("w").toDouble(), i.value("h").toDouble());
+                        l.list = first ? list : QString();
+                        out << l;
+                    }
+                } else if (o->kind == InkNode) {
+                    const qsizetype from = m_strokes.size();
+                    const QRectF box = ink(*o, 0, 0);
+                    if (m_strokes.size() > from) {
+                        m_inkInText << Block::Drawing{newId(), from, m_strokes.size(), box.topLeft()};
+                        l.html = (first ? mark : QString()) + rich::pictureHtml(m_inkInText.last().room, std::max(1.0, box.width()), std::max(1.0, box.height()));
+                        l.list = first ? list : QString();
+                        out << l;
+                    }
+                }
                 else if (o->kind == TableNode) { l.what = Line::Table; l.html = table(*o, level, sizes); out << l; }
                 else if (o->kind == FileNode) {
                     const QString name = o->props.text(FileName);
@@ -533,7 +586,8 @@ private:
         int &n = m_numbers[level];
         n = restart > 0 ? restart : n + 1;
         for (auto it = m_numbers.begin(); it != m_numbers.end();) it = it.key() > level ? m_numbers.erase(it) : std::next(it);
-        if (kind == 0 && (n == 1 || m_plainList.value(level))) {
+        const bool usual = f.left(at).isEmpty() && f.mid(at + 2).remove(QChar(0)) == "."; // as ours are written
+        if (kind == 0 && usual && (n == 1 || m_plainList.value(level))) {
             m_plainList[level] = true;
             *list = "ol";
             return;
@@ -578,20 +632,9 @@ private:
         QList<Line> words;
         for (const Line &l : std::as_const(in)) {
             if (l.what == Line::Text) words << l;
-            else if (l.what == Line::Table) lost("a table inside a table");
-            else lost(l.what == Line::Image ? "a picture inside a table" : "ink inside a table");
+            else lost("a table inside a table");
         }
         return lines(words);
-    }
-
-    /// How the first paragraph in it is aligned: 0 left, 1 in the middle, 2 right.
-    int placeOf(const Object &o, int depth = 0) const {
-        if (o.kind == TextNode) return int(o.props.num(ParagraphAlign));
-        if (depth > 8) return 0;
-        for (const quint32 list : {quint32(Children), quint32(Content)})
-            for (const Id &id : o.props.ids(list))
-                if (const Object *in = m->at(id)) return placeOf(*in, depth + 1);
-        return 0;
     }
 
     QString table(const Object &t, int level, QHash<int, int> &sizes) {
@@ -610,10 +653,9 @@ private:
         if (p.has(BordersShown) && !p.on(BordersShown)) kind << "nb";
         if (sum > 0) {
             kind << QString("t%1").arg(int(std::round(sum + w.size() * kCellRoom)));
-            // it stands where the words in its first cell stand
-            const int place = placeOf(t);
-            if (place == 1) kind << "mc";
-            else if (place == 2) kind << "mr";
+            const QString side = sideOf(t);
+            if (side == "center") kind << "mc";
+            else if (side == "right") kind << "mr";
             else if (level > 0) kind << QString("i%1").arg(int(level * kIndent));
         }
         if (!kind.isEmpty()) html += " data-id=\"x-" + kind.join('-') + '"';
@@ -670,53 +712,31 @@ private:
         return out;
     }
 
+    /// One outline is one box, whatever stands in it.
     void outline(const Object &o, double x, double y) {
         QList<Line> all;
         QHash<int, int> sizes;
         m_numbers.clear();
         m_plainList.clear();
         m_formats.clear();
+        m_inText.clear();
+        m_inkInText.clear();
         elements(o.props.ids(Children), 0, false, all, sizes);
-        bool any = false;
-        for (const Line &l : std::as_const(all)) any |= l.what != Line::Text || !rawWords(l.object->props).trimmed().isEmpty();
+        bool any = !m_inText.isEmpty() || !m_inkInText.isEmpty();
+        for (const Line &l : std::as_const(all)) any |= l.what == Line::Table || !rawWords(l.object->props).trimmed().isEmpty() || l.object->kind == FileNode;
         if (!any) return; // clicked on and left empty
-        // the frame stands at its place, and what is in it a little further in
-        double inset = 0.5 * kUnit;
-        if (const QByteArray d = o.props.data(IndentSteps); d.size() >= 8) inset = std::clamp(realAt(d, 4) * kUnit, 0.0, 200.0);
-        // measured against OneNote itself: the words begin this much further in than the frame's own steps say
-        x += inset + 12;
-        y += 5;
         int size = 15, votes = 0;
         for (auto it = sizes.begin(); it != sizes.end(); ++it) if (it.value() > votes) { votes = it.value(); size = it.key(); }
         const double width = std::max(60.0, o.props.real(MaxWidth, 13) * kUnit);
-        QList<Line> words;
-        auto put = [&](const QString &html, double w, double at) {
-            Block b{at, y, w, 0, html, size};
-            measure(b);
-            y += b.h;
-            m_blocks << b;
-        };
-        auto flush = [&] { if (!words.isEmpty()) put(lines(words), width, x); words.clear(); };
-        for (const Line &l : std::as_const(all)) {
-            if (l.what == Line::Text || l.what == Line::Table) { words << l; continue; }
-            flush();
-            double at = x + l.level * kIndent;
-            if (l.what == Line::Image) {
-                const quint32 place = l.object->props.num(ParagraphAlign);
-                if (place == 1 || place == 2) at = std::max(at, x + (width - imageSize(*l.object).width()) / (place == 1 ? 2 : 1));
-                y += image(*l.object, at, y).height();
-            } else {
-                const qsizetype from = m_strokes.size();
-                const QRectF box = ink(*l.object, 0, 0);
-                for (qsizetype i = from; i < m_strokes.size(); ++i) m_strokes[i].translate(at - box.left(), y - box.top());
-                y += box.height();
-            }
-        }
-        flush();
+        Block b{leftOf(o, x, width), y, width, 0, lines(all), size};
+        b.pictures = m_inText;
+        b.drawings = m_inkInText;
+        measure(b);
+        m_blocks << b;
     }
 
-    /// Written as the text box will write it, with its height.
-    static void measure(Block &b) {
+    /// Written as the text box will write it, with its height; what is in it is put where the words leave room.
+    void measure(Block &b) {
         rich::Style st;
         st.ink = Qt::black;
         st.accent = Qt::darkBlue;
@@ -728,6 +748,20 @@ private:
         rich::load(&doc, b.html, st);
         doc.setTextWidth(b.w);
         b.h = doc.size().height();
+        QHash<QString, QRectF> at;
+        if (!b.pictures.isEmpty() || !b.drawings.isEmpty())
+            for (const rich::TextPicture &p : rich::pictures(&doc)) at.insert(p.id, p.rect.translated(b.x, b.y));
+        for (QJsonObject &o : b.pictures) {
+            const QRectF r = at.value(o.value("id").toString());
+            o.insert("x", r.x());
+            o.insert("y", r.y());
+            o.insert("in", b.id);
+            m_images << o;
+        }
+        for (const Block::Drawing &d : std::as_const(b.drawings)) {
+            const QPointF by = at.value(d.room).topLeft() - d.corner;
+            for (qsizetype i = d.from; i < d.to; ++i) m_strokes[i].translate(by.x(), by.y());
+        }
         b.html = rich::save(&doc);
     }
 
@@ -752,7 +786,7 @@ private:
             m_page.images << o;
         }
         for (const Block &b : std::as_const(m_blocks))
-            m_page.blocks << QJsonObject{{"id", newId()}, {"x", near(b.x + dx)}, {"y", near(b.y + dy)}, {"w", std::ceil(b.w)}, {"html", b.html}, {"fs", b.size}, {"lh", 0}};
+            m_page.blocks << QJsonObject{{"id", b.id}, {"x", near(b.x + dx)}, {"y", near(b.y + dy)}, {"w", std::ceil(b.w)}, {"html", b.html}, {"fs", b.size}, {"lh", 0}};
     }
 };
 

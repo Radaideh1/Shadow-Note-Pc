@@ -42,7 +42,8 @@ static QList<Cell> exportCells(const PageView &v, const QList<PdfRect> &pdfs, co
     for (const Stroke &s : d.strokes) add(s.box);
     for (const QJsonObject &b : d.blocks)
         if (!rich::isEmpty(b.value("html").toString())) add(blockRect(b, heights.value(b.value("id").toString(), 60)));
-    for (const QJsonObject &o : d.images) add(imageRect(o));
+    for (const QJsonObject &o : d.images)
+        if (!standsInText(o)) add(imageRect(o));
     for (const PdfRect &r : pdfs) add(r.rect);
     QList<QPair<int, int>> list(used.begin(), used.end());
     // in the order of the numbers on the sheets
@@ -92,6 +93,8 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
     for (const QJsonObject &b : d.blocks) {
         auto doc = std::make_unique<QTextDocument>();
         rich::load(doc.get(), b.value("html").toString(), ownStyle(b, style));
+        for (const QJsonObject &o : d.images)
+            if (o.value("in") == b.value("id")) rich::givePicture(doc.get(), o);
         doc->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
         // text made for dark pages gets print colours
         for (auto block = doc->begin(); block.isValid(); block = block.next())
@@ -163,7 +166,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
         }
         auto images = [&](bool back) {
             for (const QJsonObject &o : d.images)
-                if (bool(o.value("back").toInt()) == back && imageRect(o).intersects(cell.area)) paintImage(g, o, true);
+                if (!standsInText(o) && bool(o.value("back").toInt()) == back && imageRect(o).intersects(cell.area)) paintImage(g, o, true);
         };
         auto ink = [&](bool hl) {
             g.save();

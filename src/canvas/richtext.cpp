@@ -2,6 +2,7 @@
 #include "core/library.h"
 #include "formulas.h"
 #include "tables.h"
+#include "textpics.h"
 #include <QAbstractTextDocumentLayout>
 #include <QFontDatabase>
 #include <QRegularExpression>
@@ -225,10 +226,17 @@ static QString monoFamily() {
     return QFontDatabase::hasFamily("JetBrains Mono") ? "JetBrains Mono" : "Consolas";
 }
 
+void setLineHeight(QTextBlockFormat &bf, double least) {
+    // Lines as high as their letters ask (a box from OneNote): Qt rounds each one up to whole pixels, and on a long
+    // page those add up. This is what is left of 30 for 18 point Calibri, 29.3 high.
+    if (least > 0) bf.setLineHeight(least, QTextBlockFormat::MinimumHeight);
+    else bf.setLineHeight(97.7, QTextBlockFormat::ProportionalHeight);
+}
+
 static void styleBlock(QTextBlockFormat &bf, const QString &tag, const Style &st) {
     bf.setProperty(TagProp, tag);
     const double lh = tag == "h1" ? st.lineHeight * 2 : st.lineHeight;
-    bf.setLineHeight(lh, QTextBlockFormat::MinimumHeight);
+    setLineHeight(bf, lh);
     bf.setLeftMargin(tag == "blockquote" || tag == "pre" ? 14 : 0);
     if (tag == "pre") bf.setBackground(QColor(128, 128, 128, 36));
     else bf.clearBackground();
@@ -369,10 +377,28 @@ struct Builder {
         if (bool own = false; t == "math" || (pasting && !n.attr.isEmpty())) {
             if (const QString tex = formulaIn(n, &own); !tex.isEmpty() || t == "math") { formula(tex, own, cf, dir, tag); return; }
         }
+        if (t == "img") { // of a pasted page nothing is known but an address
+            const QString id = n.attr.value("data-id");
+            const double w = n.attr.value("width").toDouble(), h = n.attr.value("height").toDouble();
+            if (pasting || !id.startsWith("x-") || id.size() < 3 || !(w > 0 && w < 1e5) || !(h > 0 && h < 1e5)) return;
+            QTextCharFormat pf = typing(cf);
+            pf.setObjectType(PictureObject);
+            pf.setProperty(PictureProp, id.mid(2));
+            pf.setProperty(PictureWidthProp, w);
+            pf.setProperty(PictureHeightProp, h);
+            insert(QString(QChar::ObjectReplacementCharacter), pf);
+            if (st.lineHeight <= 0) {
+                QTextBlockFormat whole;
+                whole.setLineHeight(100, QTextBlockFormat::ProportionalHeight); // the room of a picture is exact
+                c.mergeBlockFormat(whole);
+            }
+            return;
+        }
         if (t == "br") {
             if (split) return;
             if (!isLast) insert(QString(QChar::LineSeparator), cf);
             else fresh = false;
+            if (isLast && st.lineHeight <= 0 && c.block().text().isEmpty()) setLineFormat(c, cf); // an empty line is as high as its letters would be
             return;
         }
         if (n.attr.contains("style")) {
@@ -650,6 +676,7 @@ static void build(QTextDocument *doc, const QString &html, const Style &st, bool
     centreFormulas(doc);
     join(doc);
     doc->documentLayout()->registerHandler(MathObject, Formulas::get()); // last: with a layout there, every step above would lay the text out
+    doc->documentLayout()->registerHandler(PictureObject, TextPictures::get());
     doc->setUndoRedoEnabled(true);
     doc->setModified(false);
 }
@@ -803,6 +830,10 @@ static QString inlineHtml(const QTextBlock &block, const QString &tag, int baseS
                 out += QString("<span class=\"todo\" contenteditable=\"false\" data-on=\"%1\"></span>").arg(ch == QChar(0x2611) ? 1 : 0);
             continue;
         }
+        if (cf.objectType() == PictureObject) {
+            out += pictureHtml(cf.stringProperty(PictureProp), cf.doubleProperty(PictureWidthProp), cf.doubleProperty(PictureHeightProp));
+            continue;
+        }
         QString html = esc(text);
         if (isFormula(cf)) {
             const QString one = esc((cf.boolProperty(TexLineProp) ? "\\[" : "\\(") + cf.stringProperty(TexProp) + (cf.boolProperty(TexLineProp) ? "\\]" : "\\)"));
@@ -868,6 +899,15 @@ static QString attrs(const QTextBlock &b, QSet<QString> &ids) {
 static int baseOf(const QTextDocument *doc) { return doc->property("sized").toBool() ? 0 : doc->defaultFont().pixelSize(); }
 
 static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &ids, bool head = false);
+
+/// Where every size is written, so is that of an empty line: it is as high as its letters would be.
+static QString emptyLine(const QTextBlock &b, int baseSize) {
+    const QTextCharFormat cf = b.charFormat();
+    const int px = cf.intProperty(QTextFormat::FontPixelSize);
+    const QStringList fam = cf.fontFamilies().toStringList();
+    if (baseSize || !px) return "<br>";
+    return QString("<span style=\"font-size:%1px%2\"><br></span>").arg(px).arg(fam.isEmpty() ? QString() : ";font-family:'" + esc(fam.first()) + "'");
+}
 
 static QString tableOut(QTextTable *t, int baseSize, QSet<QString> &ids) {
     const bool right = tbl::rtl(t);
@@ -979,7 +1019,7 @@ static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &
                 open << lt;
             }
             const QString in = inlineHtml(b, "li", baseSize);
-            out += "<li" + attrs(b, ids) + ">" + (in.isEmpty() ? "<br>" : in) + "</li>";
+            out += "<li" + attrs(b, ids) + ">" + (in.isEmpty() ? emptyLine(b, baseSize) : in) + "</li>";
             continue;
         }
         closeLists(0);
@@ -991,7 +1031,7 @@ static QString framesHtml(QTextFrame::iterator it, int baseSize, QSet<QString> &
         if (b.text().isEmpty() && b.position() == 0 && b.next().isValid() && QTextCursor(b.next()).currentTable()) continue;
         if (tag == "hr") { out += "<hr>"; continue; }
         const QString in = inlineHtml(b, head && tag == "div" ? "th" : tag, baseSize);
-        out += "<" + tag + attrs(b, ids) + ">" + (in.isEmpty() ? "<br>" : in) + "</" + tag + ">";
+        out += "<" + tag + attrs(b, ids) + ">" + (in.isEmpty() ? emptyLine(b, baseSize) : in) + "</" + tag + ">";
     }
     closeLists(0);
     return out;
@@ -1106,7 +1146,8 @@ QTextCharFormat typing(QTextCharFormat cf) {
         cf.clearBackground();
         if (cf.hasProperty(TodoProp)) cf.clearProperty(QTextFormat::FontFamilies);
     }
-    for (int p : {int(QTextFormat::ObjectType), int(TexProp), int(TexLineProp), int(TexInkProp), int(TodoProp), int(LinkPProp), int(LinkBProp)})
+    for (int p : {int(QTextFormat::ObjectType), int(TexProp), int(TexLineProp), int(TexInkProp), int(TodoProp), int(LinkPProp), int(LinkBProp),
+                  int(PictureProp), int(PictureWidthProp), int(PictureHeightProp)})
         cf.clearProperty(p);
     return cf;
 }
@@ -1190,7 +1231,61 @@ QString selected(const QTextCursor &c) {
     return save(&tmp);
 }
 
-QString forClipboard(QString html) {
+// ---------------------------------------------------------------- pictures in the text
+
+QString pictureHtml(const QString &id, double w, double h) {
+    return QString("<img data-id=\"x-%1\" width=\"%2\" height=\"%3\">").arg(esc(id)).arg(std::round(w * 10) / 10).arg(std::round(h * 10) / 10);
+}
+
+bool namesPicture(const QString &html, const QString &id) { return !id.isEmpty() && html.contains("<img data-id=\"x-" + esc(id) + '"'); }
+
+QList<TextPicture> pictures(const QTextDocument *doc) {
+    QList<TextPicture> out;
+    for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+        if (!b.text().contains(QChar::ObjectReplacementCharacter)) continue;
+        for (auto it = b.begin(); !it.atEnd(); ++it) {
+            const QTextFragment fr = it.fragment();
+            const QTextCharFormat cf = fr.charFormat();
+            if (cf.objectType() != PictureObject) continue;
+            const QRectF at = doc->documentLayout()->blockBoundingRect(b);
+            QSizeF size = TextPictures::get()->intrinsicSize(const_cast<QTextDocument *>(doc), 0, cf);
+            for (int i = 0; i < fr.length(); ++i) { // two of the same are one fragment
+                const int pos = fr.position() + i - b.position();
+                const QTextLine line = b.layout()->lineForTextPosition(pos);
+                TextPicture p{cf.stringProperty(PictureProp), {}};
+                if (line.isValid())
+                    p.rect = QRectF(at.x() + std::min(line.cursorToX(pos), line.cursorToX(pos + 1)), at.y() + line.y() + line.ascent() - size.height(), size.width(), size.height());
+                out << p;
+            }
+        }
+    }
+    return out;
+}
+
+void givePicture(QTextDocument *doc, const QJsonObject &picture) {
+    PictureStore *store = PictureStore::of(doc);
+    if (!store) {
+        store = new PictureStore(doc);
+        doc->setProperty("pictures", QVariant::fromValue(static_cast<QObject *>(store)));
+    }
+    store->all.insert(picture.value("id").toString(), picture);
+}
+
+QJsonObject pictureOf(const QTextDocument *doc, const QString &id) {
+    const PictureStore *store = PictureStore::of(doc);
+    return store ? store->all.value(id) : QJsonObject();
+}
+
+void showPictures(QTextDocument *doc, const std::function<void()> &ready) {
+    if (PictureStore *store = PictureStore::of(doc)) store->ready = ready;
+}
+
+void dropPictures(const QTextDocument *doc) {
+    if (PictureStore *store = PictureStore::of(doc)) store->shown.clear();
+}
+
+QString forClipboard(QString html, const QHash<QString, QString> &pictures) {
+    for (auto it = pictures.begin(); it != pictures.end(); ++it) html.replace("<img data-id=\"x-" + esc(it.key()) + '"', "<img src=\"" + it.value() + '"');
     static const QRegularExpression ids(" (data-id|contenteditable)=\"[^\"]*\"");
     html.remove(ids);
     html.replace("<table", "<table border=\"1\" cellspacing=\"0\" cellpadding=\"4\" style=\"border-collapse:collapse\"");
@@ -1298,7 +1393,7 @@ QString plainText(const QString &html) {
 
 bool isEmpty(const QString &html) {
     return plainText(html).isEmpty() && !html.contains("todo") && !html.contains("nlink")
-           && !html.contains("<hr") && !html.contains("<table");
+           && !html.contains("<hr") && !html.contains("<table") && !html.contains("<img data-id=\"x-");
 }
 
 } // namespace sn::rich

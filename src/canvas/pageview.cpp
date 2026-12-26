@@ -248,6 +248,7 @@ void TextBox::focusOutEvent(QFocusEvent *e) {
 }
 
 static const QString kTextMime = "application/x-shadownote-text";
+static const QString kPicturesMime = "application/x-shadownote-pictures"; // of that text: id and data
 
 /// The selected text, without the invisible joiners.
 static void toClipboard(QTextCursor c, bool cut) {
@@ -255,8 +256,16 @@ static void toClipboard(QTextCursor c, bool cut) {
     auto *md = new QMimeData;
     const QString html = rich::selected(c);
     md->setText(rich::selectedText(c));
-    md->setHtml(rich::forClipboard(html));
+    QHash<QString, QString> pictures;
+    QJsonArray records;
+    for (const rich::TextPicture &p : rich::pictures(c.document()))
+        if (const QJsonObject o = rich::pictureOf(c.document(), p.id); !o.isEmpty() && rich::namesPicture(html, p.id)) {
+            pictures.insert(p.id, o.value("src").toString());
+            records << o;
+        }
+    md->setHtml(rich::forClipboard(html, pictures));
     md->setData(kTextMime, html.toUtf8()); // for our own pages: nothing is lost on the way
+    if (!records.isEmpty()) md->setData(kPicturesMime, QJsonDocument(records).toJson(QJsonDocument::Compact));
     QApplication::clipboard()->setMimeData(md);
     if (cut) c.removeSelectedText();
 }
@@ -586,7 +595,14 @@ void PageView::reload() {
         if (b.value("id").toString().isEmpty()) b.insert("id", newId());
         m_data.blocks << b;
     }
-    for (const QJsonValue &v : m_docRaw.value("images").toArray()) m_data.images << v.toObject();
+    QHash<QString, QString> texts;
+    for (const QJsonObject &b : std::as_const(m_data.blocks)) texts.insert(b.value("id").toString(), b.value("html").toString());
+    for (const QJsonValue &v : m_docRaw.value("images").toArray()) {
+        QJsonObject o = v.toObject();
+        // its words were rewritten elsewhere and no longer name it: it is a picture on the page again, not lost
+        if (standsInText(o) && !rich::namesPicture(texts.value(o.value("in").toString()), o.value("id").toString())) o.remove("in");
+        m_data.images << o;
+    }
     for (const QJsonValue &v : m_docRaw.value("pdfs").toArray()) m_data.pdfs << v.toObject();
     // only what this version does not know is kept as it was read; the rest lives in m_data
     for (const char *k : {"strokes", "blocks", "images", "pdfs"}) m_docRaw.remove(QLatin1String(k));
@@ -607,6 +623,7 @@ void PageView::trimMemory() {
     if (m_hl) m_hl->invalidate({});
     if (m_pen) m_pen->invalidate({});
     for (QGraphicsItem *i : std::as_const(m_pictureItems)) static_cast<PictureItem *>(i)->drop();
+    for (const TextBox *t : std::as_const(m_boxes)) rich::dropPictures(t->document());
 }
 
 void PageView::restyle() {
@@ -662,13 +679,14 @@ void PageView::rebuild() {
             f.setWeight(QFont::DemiBold);
             m_title->setFont(f);
             m_title->document()->setDocumentMargin(0);
-            m_title->setTextWidth(560);
+            m_title->setTextWidth(a4 ? 560 : 700);
             m_title->setDefaultTextColor(inkColor());
             m_title->setPlainText(m_lib->item(m_id).value("title").toString());
             m_title->setPos(at);
             m_title->setZValue(6);
             m_title->setTextInteractionFlags(m_readOnly ? Qt::NoTextInteraction : Qt::TextEditorInteraction);
             connect(m_title->document(), &QTextDocument::contentsChanged, this, [this] {
+                placeDate();
                 if (!m_loading) m_titleTimer.start();
             });
             const double created = m_lib->item(m_id).value("createdAt").toDouble();
@@ -678,7 +696,7 @@ void PageView::rebuild() {
             df.setPixelSize(13);
             m_date->setFont(df);
             m_date->setBrush(textStyle().mute);
-            m_date->setPos(at + QPointF(0, 42));
+            placeDate();
             m_date->setZValue(6);
         }
         if (!focusedId.isEmpty() && m_boxes.contains(focusedId)) m_boxes.value(focusedId)->setFocus();
@@ -691,6 +709,13 @@ void PageView::rebuild() {
     emit stateChanged();
 }
 
+// Under the title, however many lines that takes.
+void PageView::placeDate() {
+    if (!m_title || !m_date) return;
+    const double more = m_title->document()->size().height() - QFontMetricsF(m_title->font()).height();
+    m_date->setPos(m_title->pos() + QPointF(0, 42 + std::max(0.0, std::floor(more))));
+}
+
 void PageView::layoutBoard(bool onlyGrow) {
     m_pdfRects = pdfRects(m_data.pdfs, m_pdfPage);
     double mx = 0, my = 0;
@@ -700,6 +725,7 @@ void PageView::layoutBoard(bool onlyGrow) {
         my = std::max(my, r.bottom());
     }
     for (const QJsonObject &o : std::as_const(m_data.images)) {
+        if (standsInText(o)) continue;
         const QRectF r = imageRect(o);
         mx = std::max(mx, r.right());
         my = std::max(my, r.bottom());
@@ -751,6 +777,7 @@ void PageView::placeImages() {
             m_pictureItems << item;
         }
         item->setZValue(o.value("back").toInt() || o.value("back").toBool() ? 2 : 4);
+        item->setVisible(!standsInText(o)); // the text draws those
     }
 }
 
@@ -763,6 +790,9 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     auto *doc = new QTextDocument(t);
     rich::load(doc, b.value("html").toString(), ownStyle(b, textStyle()));
     doc->setProperty("sized", b.contains("fs"));
+    for (const QJsonObject &o : std::as_const(m_data.images))
+        if (o.value("in").toString() == id) rich::givePicture(doc, o);
+    lookPictures(t, doc);
     t->setDocument(doc);
     t->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
     t->setPos(b.value("x").toDouble(), b.value("y").toDouble());
@@ -784,6 +814,10 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     });
     connect(t->document(), &QTextDocument::cursorPositionChanged, this, [this] { emit stateChanged(); });
     return t;
+}
+
+void PageView::lookPictures(TextBox *t, QTextDocument *doc) {
+    rich::showPictures(doc, [t = QPointer<TextBox>(t)] { if (t) t->update(); });
 }
 
 void PageView::styleTextBox(TextBox *t) {
@@ -825,9 +859,32 @@ void PageView::commitTexts() {
     const bool was = std::exchange(m_loading, true); // ids stamped while saving are not edits
     for (const QString &id : ids) {
         const int i = blockIndex(id);
-        if (i >= 0 && m_boxes.contains(id)) m_data.blocks[i].insert("html", rich::save(m_boxes.value(id)->document()));
+        if (i < 0 || !m_boxes.contains(id)) continue;
+        m_data.blocks[i].insert("html", rich::save(m_boxes.value(id)->document()));
+        syncPictures(id);
     }
     m_loading = was;
+}
+
+void PageView::syncPictures(const QString &id) {
+    const TextBox *t = m_boxes.value(id);
+    if (!t) return;
+    QSet<QString> there;
+    for (const rich::TextPicture &p : rich::pictures(t->document())) {
+        QJsonObject o = rich::pictureOf(t->document(), p.id);
+        if (o.isEmpty()) continue;
+        there.insert(p.id);
+        // where it is, for a version that shows it on the page
+        const QRectF r = p.rect.translated(t->pos());
+        auto near = [](double v) { return std::round(v * 10) / 10; };
+        for (const auto &[key, v] : {std::pair{"x", r.x()}, {"y", r.y()}, {"w", r.width()}, {"h", r.height()}}) o.insert(QLatin1String(key), near(v));
+        o.insert("r", 0);
+        o.insert("in", id);
+        if (const int i = imageIndex(p.id); i >= 0) m_data.images[i] = o;
+        else m_data.images << o;
+    }
+    m_data.images.removeIf([&](const QJsonObject &o) { return o.value("in").toString() == id && !there.contains(o.value("id").toString()); });
+    placeImages();
 }
 
 void PageView::markDirty() {
@@ -846,6 +903,9 @@ void PageView::save() {
     m_saveTimer.stop();
     m_dirty = false;
     commitTexts();
+    QSet<QString> holders;
+    for (const QJsonObject &i : std::as_const(m_data.images)) if (standsInText(i)) holders.insert(i.value("in").toString());
+    for (const QString &id : std::as_const(holders)) syncPictures(id); // the box may have been moved
     QJsonObject o = m_docRaw;
     o.insert("id", m_id);
     o.insert("paper", m_paper);
@@ -1559,10 +1619,25 @@ void PageView::paste(bool plain) {
             m_selStrokes.insert(int(m_data.strokes.size()));
             m_data.strokes << s;
         }
-        for (const char *key : {"blocks", "images"}) {
+        QHash<QString, QString> boxes; // those with pictures in them: the old id and the new
+        QHash<QString, QHash<QString, QString>> named;
+        for (const QJsonValue &v : o.value("images").toArray())
+            if (const QJsonObject i = v.toObject(); standsInText(i)) {
+                boxes.insert(i.value("in").toString(), newId());
+                named[i.value("in").toString()].insert(i.value("id").toString(), newId());
+            }
+        for (const char *key : {"images", "blocks"}) { // the text is given its pictures when it is made
             for (const QJsonValue &v : o.value(QLatin1String(key)).toArray()) {
                 QJsonObject x = v.toObject();
-                x.insert("id", newId());
+                const QString was = x.value("id").toString(), in = x.value("in").toString();
+                x.insert("id", !in.isEmpty() ? named.value(in).value(was) : boxes.value(was, newId()));
+                if (!in.isEmpty()) x.insert("in", boxes.value(in));
+                if (named.contains(was)) {
+                    QString html = x.value("html").toString();
+                    const auto ids = named.value(was);
+                    for (auto it = ids.begin(); it != ids.end(); ++it) html.replace("<img data-id=\"x-" + it.key() + '"', "<img data-id=\"x-" + it.value() + '"');
+                    x.insert("html", html);
+                }
                 x.insert("x", x.value("x").toDouble() + d);
                 x.insert("y", x.value("y").toDouble() + d);
                 if (QLatin1String(key) == QLatin1String("blocks")) {
@@ -1570,7 +1645,7 @@ void PageView::paste(bool plain) {
                     m_data.blocks << x;
                     addTextItem(x);
                 } else {
-                    m_selImages.insert(x.value("id").toString());
+                    if (in.isEmpty()) m_selImages.insert(x.value("id").toString());
                     m_data.images << x;
                 }
             }
@@ -1590,8 +1665,18 @@ void PageView::paste(bool plain) {
     if (!clipboardLink().isEmpty()) { pasteLink(); return; }
     const QString text = m->text();
     QString html;
+    QList<QJsonObject> pictures; // in the text, each under a new id
     if (plain) html = md::plainToHtml(text);
-    else if (m->hasFormat(kTextMime)) html = QString::fromUtf8(m->data(kTextMime));
+    else if (m->hasFormat(kTextMime)) {
+        html = QString::fromUtf8(m->data(kTextMime));
+        for (const QJsonValue &v : QJsonDocument::fromJson(m->data(kPicturesMime)).array()) {
+            QJsonObject o = v.toObject();
+            const QString id = newId();
+            html.replace("<img data-id=\"x-" + o.value("id").toString() + '"', "<img data-id=\"x-" + id + '"');
+            o.insert("id", id);
+            pictures << o;
+        }
+    }
     else {
         // Markdown and LaTeX, as ChatGPT and others give them, unless the page they were copied from has them drawn already
         static const QRegularExpression drawn("<(h[1-6]|b|strong|li|table|math|blockquote|pre)[\\s>]|class=\"[^\"]*katex|data-math=", QRegularExpression::CaseInsensitiveOption);
@@ -1611,11 +1696,17 @@ void PageView::paste(bool plain) {
         } else {
             rich::insert(c, html, textStyle(t));
         }
+        for (const QJsonObject &o : std::as_const(pictures)) rich::givePicture(t->document(), o);
+        lookPictures(t, t->document());
         t->setTextCursor(c);
         widenFor(t);
     } else {
         insertHtml(html, newSpot());
-        if (TextBox *made = m_boxes.value(m_data.blocks.last().value("id").toString())) widenFor(made);
+        if (TextBox *made = m_boxes.value(m_data.blocks.last().value("id").toString())) {
+            for (const QJsonObject &o : std::as_const(pictures)) rich::givePicture(made->document(), o);
+            lookPictures(made, made->document());
+            widenFor(made);
+        }
     }
     emit stateChanged();
 }
