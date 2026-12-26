@@ -9,7 +9,9 @@ const exe = process.argv[2];
 const data = mkdtempSync(join(tmpdir(), 'sn-test-'));
 const port = 18787;
 let failed = 0;
-const check = (ok, name) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`); if (!ok) failed++; };
+const check = (ok, name) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`); if (ok) return; failed++;
+  // on GitHub it is shown on the run itself, as its log needs a login
+  if (process.env.GITHUB_ACTIONS) console.log(`::error::sync_test: ${name}`); };
 
 // an existing folder written by the old Node server is taken over as it is
 for (const d of ['items', 'docs', 'files']) mkdirSync(join(data, d), { recursive: true });
@@ -33,7 +35,7 @@ function client(code, dev, since = 0) {
     for (;;) {
       const i = inbox.findIndex(m => m.t === t && pred(m));
       if (i >= 0) return inbox.splice(i, 1)[0];
-      if (Date.now() > end) throw new Error(`timeout waiting for ${t}`);
+      if (Date.now() > end) throw new Error(`timeout: ${dev} waits for ${t}, socket ${ws.readyState}, has ${inbox.map(m => m.t).join(' ') || 'nothing'}`);
       await new Promise(r => { waiting.push(r); setTimeout(r, 200); });
     }
   };
