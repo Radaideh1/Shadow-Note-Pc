@@ -455,7 +455,17 @@ int main(int argc, char **argv) {
         check(with == before, "the A4 guides move nothing on the page");
         check(other > 0 && other < plain.width() * plain.height() / 50, QString("they only add their lines and numbers (%1 dots)").arg(other));
         view->setPaper("a4", false);
-        check(look() == plain && places() == before, "and leave nothing behind when they are put away");
+        const QImage after = look();
+        const QStringList then = places();
+        QRect differs;
+        for (int y = 0; y < plain.height(); ++y)
+            for (int x = 0; x < plain.width(); ++x)
+                if (after.size() != plain.size() || plain.pixel(x, y) != after.pixel(x, y)) differs |= QRect(x, y, 1, 1);
+        QStringList moved;
+        for (const QString &one : then) if (!before.contains(one)) moved << one;
+        check(differs.isNull() && then == before,
+              QString("and leave nothing behind when they are put away (%1,%2 %3x%4 of %5x%6; %7)").arg(differs.x()).arg(differs.y())
+                  .arg(differs.width()).arg(differs.height()).arg(after.width()).arg(after.height()).arg(moved.join(" | ")));
         view->setZoom(zoom);
         view->horizontalScrollBar()->setValue(scrolled.x()); // what follows is written where it is on screen
         view->verticalScrollBar()->setValue(scrolled.y());
