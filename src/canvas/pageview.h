@@ -86,6 +86,8 @@ public:
     void setPaper(const QString &key, const QJsonValue &v);
 
     void undo();
+    void undoStep(); // in the text while writing, or on the page
+    void redoStep();
     void redo();
 
     // view
@@ -114,8 +116,15 @@ public:
     void paintStyle(bool on);
     bool paintingStyle() const { return m_painting; }
     void insertHtml(const QString &html, QPointF at = {-1, -1}, double width = 0);
-    void insertImage(const QImage &img, QPointF at = {-1, -1});
-    bool insertImageFile(const QString &path);
+    /// A picture where the writing is: in the text box, on a line of its own. With a place given, or nothing being
+    /// written, it goes onto the page (into a text box when the place is in one).
+    void insertImage(const QImage &img, QPointF at = {-1, -1}, TextBox *writing = nullptr);
+    bool insertImageFile(const QString &path, TextBox *writing = nullptr);
+    /// The box being written in, also while a dialog is open.
+    TextBox *writingBox() const;
+    /// The selected picture: from the page into the text box under it (or a new one), and from the text onto the page.
+    void pictureIntoText();
+    void pictureOutOfText();
     void insertTemplate(const QString &src, double w, double h, bool keep);
     bool insertPdf(const QString &fileId, const QString &name, const QList<QSizeF> &sizes);
     void removePdfs();
@@ -169,7 +178,7 @@ private:
     enum class Src { Mouse, Pen, PenEraser, Finger };
     enum class Act {
         None, Draw, Erase, Lasso, Shape, Pan, Marquee, MoveSel, MoveImage, SizeImage, TurnImage,
-        MoveBlock, SizeBlock, PressBlock, SizeColumn, MoveRuler, TurnRuler, Wheel, TextPass
+        MoveBlock, SizeBlock, PressBlock, PressPicture, MovePicture, SizePicture, SizeColumn, MoveRuler, TurnRuler, Wheel, TextPass
     };
 
     // building the scene
@@ -193,6 +202,29 @@ private:
     /// The records of the pictures in a box, as its text has them now.
     void syncPictures(const QString &blockId);
     void lookPictures(TextBox *t, QTextDocument *doc);
+    /// A picture in the words of a box, and where it is on the page.
+    struct InText {
+        TextBox *box = nullptr;
+        rich::TextPicture picture;
+        QRectF rect;
+        explicit operator bool() const { return box; }
+    };
+    InText pictureAt(TextBox *t, QPointF scene) const;
+    InText pickedPicture() const; // the one that is selected, alone
+    void pickPicture(const InText &p);
+    /// Where a picture let go at `scene` would go: a box, one of its lines, before or after it.
+    struct Drop {
+        QPointer<TextBox> box;
+        int line = -1;
+        bool after = false;
+        QLineF mark;
+    };
+    Drop dropAt(QPointF scene) const;
+    void movePicture(const InText &from, const Drop &to);
+    void takeOut(const InText &from, QPointF at);
+    QJsonObject pictureRecord(const QImage &img) const;
+    /// Several boxes and the page change in one step, which only the page can undo.
+    void oneStep(const QList<TextBox *> &boxes, const std::function<void()> &change);
     void markDirty();
     void pushUndo();             // before a change
     void keepForUndo();
@@ -277,6 +309,9 @@ private:
     QString m_selImage, m_selBlock;
     QJsonObject m_imageBefore;
     int m_corner = -1;
+    Drop m_drop;             // of the picture being dragged
+    double m_boxWidth = 0;   // of its box, before
+    bool m_resized = false;
 
     // ruler
     QPointF m_rulerPos;
@@ -295,7 +330,7 @@ private:
 
     QRectF m_flash;
     QTimer m_flashTimer;
-    QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_blkBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
+    QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_txtBar = nullptr, *m_blkBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
     QToolButton *m_pill = nullptr, *m_lockBtn = nullptr;
     QString m_ctrlSide;
     bool m_ctrlRight = false, m_shiftRight = false;

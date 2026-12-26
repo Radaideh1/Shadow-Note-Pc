@@ -243,7 +243,7 @@ int main(int argc, char **argv) {
             case 6: v->paste(); break;
             case 7: v->copySelection(); break;
             case 8: v->duplicateSelection(); break;
-            case 9: v->deleteSelection(); break;
+            case 9: if (pick(3)) (pick(2) ? v->pictureIntoText() : v->pictureOutOfText()); else v->deleteSelection(); break;
             case 11: case 12: case 13: { // things copied elsewhere
                 static const QStringList texts{"### T\n\n\\\\[ \\frac{1}{x} \\\\]\n\n- a\n  - b $x^2$\n\n| a | b |\n|---|---|\n| 1 | **2** |", "one\ttwo\nthree\tfour", "plain words\n\nmore"};
                 auto *m = new QMimeData;

@@ -252,6 +252,23 @@ static void styleForTag(QTextCharFormat &cf, const QString &tag, const Style &st
     if (tag == "pre") cf.setFontFamilies({monoFamily()});
 }
 
+static QTextCharFormat pictureFormat(const QTextCharFormat &around, const QString &id, double w, double h) {
+    QTextCharFormat pf = typing(around);
+    pf.setObjectType(PictureObject);
+    pf.setProperty(PictureProp, id);
+    pf.setProperty(PictureWidthProp, w);
+    pf.setProperty(PictureHeightProp, h);
+    return pf;
+}
+
+/// The room of a picture is exact: a line with one in it is not drawn together.
+static void wholeLine(QTextCursor c, const Style &st) {
+    if (st.lineHeight > 0) return;
+    QTextBlockFormat whole;
+    whole.setLineHeight(100, QTextBlockFormat::ProportionalHeight);
+    c.mergeBlockFormat(whole);
+}
+
 static Qt::Alignment alignmentOf(const QString &align) {
     return align == "center" ? Qt::AlignHCenter : align == "right" ? Qt::AlignRight | Qt::AlignAbsolute
          : align == "left" ? Qt::AlignLeft | Qt::AlignAbsolute : Qt::Alignment(Qt::AlignLeft);
@@ -380,18 +397,9 @@ struct Builder {
         if (t == "img") { // of a pasted page nothing is known but an address
             const QString id = n.attr.value("data-id");
             const double w = n.attr.value("width").toDouble(), h = n.attr.value("height").toDouble();
-            if (pasting || !id.startsWith("x-") || id.size() < 3 || !(w > 0 && w < 1e5) || !(h > 0 && h < 1e5)) return;
-            QTextCharFormat pf = typing(cf);
-            pf.setObjectType(PictureObject);
-            pf.setProperty(PictureProp, id.mid(2));
-            pf.setProperty(PictureWidthProp, w);
-            pf.setProperty(PictureHeightProp, h);
-            insert(QString(QChar::ObjectReplacementCharacter), pf);
-            if (st.lineHeight <= 0) {
-                QTextBlockFormat whole;
-                whole.setLineHeight(100, QTextBlockFormat::ProportionalHeight); // the room of a picture is exact
-                c.mergeBlockFormat(whole);
-            }
+            if ((pasting && !c.document()->property("given").toStringList().contains(id.mid(2))) || !id.startsWith("x-") || id.size() < 3 || !(w > 0 && w < 1e5) || !(h > 0 && h < 1e5)) return;
+            insert(QString(QChar::ObjectReplacementCharacter), pictureFormat(cf, id.mid(2), w, h));
+            wholeLine(c, st);
             return;
         }
         if (t == "br") {
@@ -1252,7 +1260,7 @@ QList<TextPicture> pictures(const QTextDocument *doc) {
             for (int i = 0; i < fr.length(); ++i) { // two of the same are one fragment
                 const int pos = fr.position() + i - b.position();
                 const QTextLine line = b.layout()->lineForTextPosition(pos);
-                TextPicture p{cf.stringProperty(PictureProp), {}};
+                TextPicture p{cf.stringProperty(PictureProp), {}, fr.position() + i};
                 if (line.isValid())
                     p.rect = QRectF(at.x() + std::min(line.cursorToX(pos), line.cursorToX(pos + 1)), at.y() + line.y() + line.ascent() - size.height(), size.width(), size.height());
                 out << p;
@@ -1282,6 +1290,98 @@ void showPictures(QTextDocument *doc, const std::function<void()> &ready) {
 
 void dropPictures(const QTextDocument *doc) {
     if (PictureStore *store = PictureStore::of(doc)) store->shown.clear();
+}
+
+/// The side a line is written from. One without letters is as the lines before it.
+static bool fromRight(QTextBlock b) {
+    for (; b.isValid(); b = b.previous()) {
+        const QString dir = b.blockFormat().stringProperty(DirProp);
+        if (dir == "rtl" || dir == "ltr") return dir == "rtl";
+        const QString text = b.text();
+        if (std::any_of(text.begin(), text.end(), [](QChar ch) { return ch.isLetter(); })) return b.textDirection() == Qt::RightToLeft;
+    }
+    return false;
+}
+
+/// Write a picture into an empty line.
+static void fillLine(QTextCursor line, const QTextCharFormat &pf, bool rtl, const QString &align, const Style &st) {
+    if (line.blockFormat().stringProperty(TagProp) != "div") setBlockTag(line, "div", st);
+    setDirection(line, rtl ? "rtl" : "ltr");
+    setAlign(line, align);
+    wholeLine(line, st);
+    line.insertText(QString(QChar::ObjectReplacementCharacter), pf);
+}
+
+static QTextBlockFormat newLine(QTextBlockFormat bf) {
+    bf.clearProperty(IdProp);
+    return bf;
+}
+
+void insertPicture(QTextCursor &c, const QString &id, double w, double h, const Style &st) {
+    c.beginEditBlock();
+    if (c.hasSelection()) c.removeSelectedText();
+    const QTextCharFormat cf = typing(c.charFormat()), pf = pictureFormat(cf, id, w, h);
+    if (c.currentList()) { // under the words of the item
+        if (!c.atBlockStart()) c.insertText(QString(QChar::LineSeparator), cf);
+        c.insertText(QString(QChar::ObjectReplacementCharacter), pf);
+        wholeLine(c, st);
+        if (!c.atBlockEnd()) c.insertText(QString(QChar::LineSeparator), cf);
+    } else {
+        const bool rtl = fromRight(c.block());
+        const QString align = c.blockFormat().stringProperty(AlignProp);
+        if (!c.atBlockStart()) c.insertBlock(newLine(c.blockFormat()), cf);
+        c.insertBlock(newLine(c.blockFormat()), cf); // what followed the cursor, or an empty line to go on in
+        fillLine(QTextCursor(c.block().previous()), pf, rtl, align == "center" ? align : QString(), st);
+        if (c.block().text().isEmpty() && c.blockFormat().stringProperty(TagProp).startsWith('h')) setBlockTag(c, "div", st);
+    }
+    c.endEditBlock();
+    c.setCharFormat(typing(c.block().text().isEmpty() ? c.blockCharFormat() : cf));
+}
+
+void setPicture(QTextCursor c, bool after, const QString &id, double w, double h, const QString &align, const Style &st) {
+    c.beginEditBlock();
+    c.movePosition(after ? QTextCursor::EndOfBlock : QTextCursor::StartOfBlock);
+    const QTextCharFormat cf = typing(c.charFormat()), pf = pictureFormat(cf, id, w, h);
+    if (c.currentList()) {
+        if (after) c.insertText(QString(QChar::LineSeparator), cf);
+        c.insertText(QString(QChar::ObjectReplacementCharacter), pf);
+        if (!after) c.insertText(QString(QChar::LineSeparator), cf);
+        wholeLine(c, st);
+    } else {
+        const bool rtl = fromRight(c.block());
+        if (!c.block().text().isEmpty()) {
+            const QTextBlockFormat bf = c.blockFormat();
+            c.insertBlock(newLine(bf), cf);
+            if (!after) { // the words keep their line's id
+                c.setBlockFormat(bf);
+                c.movePosition(QTextCursor::PreviousBlock);
+                c.setBlockFormat(newLine(bf));
+            }
+        }
+        fillLine(c, pf, rtl, align, st);
+    }
+    c.endEditBlock();
+}
+
+void takePicture(QTextCursor c) {
+    auto place = [](const QTextBlock &b) { // lines of one cell, or of the text outside the tables
+        QTextCursor at(b);
+        QTextTable *t = at.currentTable();
+        return std::pair<QTextTable *, int>(t, t ? t->cellAt(at).firstPosition() : -1);
+    };
+    c.beginEditBlock();
+    c.removeSelectedText();
+    const QTextBlock b = c.block();
+    if (plain(b.text()).isEmpty() && !b.textList()) {
+        if (b.previous().isValid() && place(b.previous()) == place(b)) c.deletePreviousChar();
+        else if (b.next().isValid() && place(b.next()) == place(b)) c.deleteChar();
+    } else if (!c.atBlockStart() && c.document()->characterAt(c.position() - 1) == QChar::LineSeparator
+               && (c.atBlockEnd() || c.document()->characterAt(c.position()) == QChar::LineSeparator)) {
+        c.deletePreviousChar(); // it had a line of its own within the item
+    } else if (c.atBlockStart() && c.document()->characterAt(c.position()) == QChar::LineSeparator) {
+        c.deleteChar();
+    }
+    c.endEditBlock();
 }
 
 QString forClipboard(QString html, const QHash<QString, QString> &pictures) {
@@ -1339,6 +1439,7 @@ void insert(QTextCursor &c, const QString &html, const Style &st) {
     QTextList *list = tmp.begin().textList();
     const QTextListFormat listLook = list ? list->format() : QTextListFormat();
     c.insertFragment(QTextDocumentFragment(&tmp));
+    if (const QTextBlock line = c.document()->findBlock(start); line.text().contains(QChar::ObjectReplacementCharacter) && !pictures(&tmp).isEmpty()) wholeLine(QTextCursor(line), st);
     if (onEmpty && lines) { // Qt leaves the look of the line it was put on
         QTextCursor f(c.document());
         f.setPosition(start);
@@ -1355,8 +1456,9 @@ void insert(QTextCursor &c, const QString &html, const Style &st) {
     centreFormulas(c.document());
 }
 
-QString cleanPaste(const QString &html) {
+QString cleanPaste(const QString &html, const QStringList &pictures) {
     QTextDocument doc;
+    doc.setProperty("given", pictures);
     Style st;
     st.ink = Qt::black;
     build(&doc, html, st, true);

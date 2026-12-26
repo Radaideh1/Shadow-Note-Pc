@@ -145,7 +145,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
                 for (const PdfRect &r : pdfs) keep -= r.rect.toAlignedRect();
                 g.setClipRegion(keep, Qt::IntersectClip);
             }
-            paintRules(g, cell.area, v.paper(), true);
+            paintRules(g, cell.area, v.paper(), Qt::white, true);
             g.restore();
         }
         for (const PdfRect &r : pdfs) {

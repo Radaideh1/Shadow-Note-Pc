@@ -153,6 +153,11 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
                 const QRectF r = t->sceneBoundingRect();
                 if (!r.adjusted(-ring, -ring - 8, ring + 6, ring).contains(s)) continue;
                 hover = r;
+                if (const InText p = r.contains(s) ? pictureAt(t, s) : InText()) {
+                    hover = p.rect;
+                    shape = Qt::SizeAllCursor;
+                    continue;
+                }
                 if (QTextTable *tb = nullptr; r.contains(s) && tbl::edgeAt(t->document(), t->mapFromScene(s), 4 / zoom(), &tb) > 0) {
                     shape = Qt::SplitHCursor;
                     continue;
@@ -185,6 +190,7 @@ void PageView::mouseReleaseEvent(QMouseEvent *e) {
             formatText("pastestyle");
             paintStyle(false);
         }
+        updateBars();
         emit stateChanged(); // the ribbon shows what is under the cursor
         return;
     }
@@ -221,6 +227,8 @@ QString PageView::linkUnder(TextBox *t, QPointF local, QString *block) const {
 
 void PageView::mouseDoubleClickEvent(QMouseEvent *e) {
     if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) {
+        for (TextBox *t : std::as_const(m_boxes))
+            if (pictureAt(t, toScene(e->position()))) { press(e->position(), 0.5, Src::Mouse, e->button(), e->modifiers()); return; }
         // on a formula: change it
         if (TextBox *t = m_lastBox; t && inText()) {
             QTextDocument *doc = t->document();
@@ -313,6 +321,19 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
                 return;
             }
         }
+        if (const InText p = pickedPicture()) {
+            const QPointF corners[4]{p.rect.topLeft(), p.rect.topRight(), p.rect.bottomRight(), p.rect.bottomLeft()};
+            for (int i = 0; i < 4; ++i) {
+                if (QLineF(s, corners[i]).length() > h) continue;
+                m_act = Act::SizePicture;
+                m_corner = i;
+                m_imageBefore = {{"x", p.rect.x()}, {"y", p.rect.y()}, {"w", p.rect.width()}, {"h", p.rect.height()}};
+                m_boxWidth = p.box->textWidth();
+                m_resized = false;
+                updateBars();
+                return;
+            }
+        }
         // a text box: inside it, or in the band around it, which moves it (its right side sets the width)
         const double ring = 10 / z;
         for (TextBox *t : std::as_const(m_boxes)) {
@@ -331,6 +352,13 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
                 return;
             }
             clearSelection();
+            if (const InText p = mods == Qt::NoModifier ? pictureAt(t, s) : InText()) {
+                pickPicture(p);
+                m_act = Act::PressPicture;
+                updateBars();
+                viewport()->update();
+                return;
+            }
             const QPointF local = t->mapFromScene(s);
             if (QTextTable *tb = nullptr; (m_sizeColumn = tbl::edgeAt(t->document(), local, 4 / z, &tb)) > 0) {
                 m_sizeTable = tb;
@@ -462,6 +490,11 @@ void PageView::move(QPointF vp, double pressure) {
         m_scene.clearFocus();
         m_act = Act::MoveBlock;
     }
+    if (m_act == Act::PressPicture) {
+        if (QLineF(m_startVp, vp).length() < QApplication::startDragDistance()) return;
+        m_act = Act::MovePicture;
+        setCursor(Qt::ClosedHandCursor);
+    }
     const QPointF s = toScene(vp);
     const double z = zoom();
     const QPointF d = s - m_last;
@@ -576,6 +609,38 @@ void PageView::move(QPointF vp, double pressure) {
         if (TextBox *t = m_boxes.value(m_selBlock)) {
             if (m_act == Act::MoveBlock) t->setPos(std::max(0.0, t->x() + d.x()), std::max(0.0, t->y() + d.y()));
             else t->setTextWidth(std::max(60.0, s.x() - t->x()));
+            viewport()->update();
+        }
+        break;
+    case Act::MovePicture:
+        m_drop = dropAt(s);
+        viewport()->update();
+        break;
+    case Act::SizePicture:
+        if (const InText p = pickedPicture()) {
+            const QRectF r(m_imageBefore.value("x").toDouble(), m_imageBefore.value("y").toDouble(), m_imageBefore.value("w").toDouble(), m_imageBefore.value("h").toDouble());
+            const QPointF diag((m_corner == 1 || m_corner == 2 ? 1 : -1) * r.width(), (m_corner >= 2 ? 1 : -1) * r.height());
+            const double k = 1 + QPointF::dotProduct(s - m_start, diag) / std::max(1.0, QPointF::dotProduct(diag, diag));
+            QTextCursor c = p.box->textCursor();
+            // a box grows with a picture larger than itself; a cell of a table does not
+            const double most = c.currentTable() ? std::max(24.0, p.box->document()->documentLayout()->blockBoundingRect(c.block()).width()) : 2400;
+            const double w = std::round(std::clamp(r.width() * k, 24.0, most));
+            const auto look = c.charFormat();
+            if (w == look.doubleProperty(rich::PictureWidthProp)) break;
+            QTextCharFormat size;
+            size.setProperty(rich::PictureWidthProp, w);
+            size.setProperty(rich::PictureHeightProp, std::max(1.0, std::round(w * r.height() / std::max(1.0, r.width()))));
+            // one undo step, however long the drag
+            if (std::exchange(m_resized, true)) {
+                c.joinPreviousEditBlock();
+            } else {
+                pushUndo();
+                m_textUndoPending = true;
+                c.beginEditBlock();
+            }
+            c.mergeCharFormat(size);
+            c.endEditBlock();
+            if (!c.currentTable()) p.box->setTextWidth(std::max(m_boxWidth, w));
             viewport()->update();
         }
         break;
@@ -705,6 +770,24 @@ void PageView::release(QPointF vp) {
         else markDirty();
         break;
     }
+    case Act::MovePicture: {
+        const Drop to = std::exchange(m_drop, {});
+        if (const InText p = pickedPicture()) {
+            if (to.box) movePicture(p, to);
+            else takeOut(p, p.rect.topLeft() + s - m_start);
+        }
+        break;
+    }
+    case Act::SizePicture:
+        if (const InText p = pickedPicture())
+            if (const int i = blockIndex(p.box->id()); i >= 0 && p.box->textWidth() != m_boxWidth) {
+                m_data.blocks[i].insert("w", std::round(p.box->textWidth()));
+                commitTexts();
+                p.box->document()->clearUndoRedoStacks(); // the width belongs to the step, which the text alone does not know
+                markDirty();
+            }
+        if (m_resized) m_textUndoPending = false;
+        break;
     case Act::MoveBlock:
     case Act::SizeBlock: {
         const int i = blockIndex(m_selBlock);
@@ -1109,6 +1192,8 @@ void PageView::keyReleaseEvent(QKeyEvent *e) {
 
 void PageView::contextMenuEvent(QContextMenuEvent *e) {
     if (m_id.isEmpty() || m_readOnly || m_tools->tool != Tool::Type) { e->accept(); return; }
+    for (TextBox *t : std::as_const(m_boxes))
+        if (const InText p = pictureAt(t, toScene(e->pos()))) { clearSelection(); pickPicture(p); updateBars(); break; }
     QMenu m(this);
     const bool inText = m_scene.focusItem() && m_lastBox;
     if (inText) {
@@ -1117,6 +1202,7 @@ void PageView::contextMenuEvent(QContextMenuEvent *e) {
     }
     m.addAction("Paste", this, [this] { paste(); });
     m.addAction("Paste text only", this, [this] { paste(true); });
+    if (pickedPicture()) m.addAction("Out of the text", this, [this] { pictureOutOfText(); });
     m.addSeparator();
     if (inText) {
         m.addAction("Copy link to this line", this, [this] { copyLineLink(); });
@@ -1244,6 +1330,23 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
         g->drawRoundedRect(QRectF(r.center().x() - 24, r.top() - 10, 48, 6), 3, 3);
         g->drawRoundedRect(QRectF(r.right() + 5, r.center().y() - 11, 4, 22), 2, 2);
         g->setBrush(Qt::NoBrush);
+    }
+    if (const InText p = pickedPicture()) {
+        g->setPen(solid);
+        g->drawRect(p.rect);
+        if (m_act == Act::MovePicture) {
+            if (m_drop.box) {
+                g->setPen(QPen(acc, 3 / z, Qt::SolidLine, Qt::RoundCap));
+                g->drawLine(m_drop.mark);
+            } else {
+                g->setPen(dash);
+                g->drawRect(p.rect.translated(m_last - m_start));
+            }
+        } else {
+            g->setBrush(Qt::white);
+            for (const QPointF &c : {p.rect.topLeft(), p.rect.topRight(), p.rect.bottomRight(), p.rect.bottomLeft()}) g->drawEllipse(c, 7 / z, 7 / z);
+            g->setBrush(Qt::NoBrush);
+        }
     }
     const int si = imageIndex(m_selImage);
     if (si >= 0) {

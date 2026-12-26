@@ -62,7 +62,7 @@ QString selected(const QTextCursor &cursor);
 QString forClipboard(QString html, const QHash<QString, QString> &pictures = {});
 
 /// A picture in the text, and where it stands in the document (empty before there is a layout).
-struct TextPicture { QString id; QRectF rect; };
+struct TextPicture { QString id; QRectF rect; int position = -1; };
 QList<TextPicture> pictures(const QTextDocument *doc);
 /// Hand a document the data of a picture its text names: a record as on the page, with "id" and "src".
 void givePicture(QTextDocument *doc, const QJsonObject &picture);
@@ -71,6 +71,12 @@ QJsonObject pictureOf(const QTextDocument *doc, const QString &id);
 /// Pictures are read as sharp as the screen needs; `ready` is called when a sharper one has arrived.
 void showPictures(QTextDocument *doc, const std::function<void()> &ready);
 void dropPictures(const QTextDocument *doc);
+/// Put one at the cursor, on a line of its own that is written from the same side; the cursor goes to the line after it.
+void insertPicture(QTextCursor &cursor, const QString &id, double width, double height, const Style &style);
+/// The same before or after the line the cursor is in, leaving that line as it is.
+void setPicture(QTextCursor line, bool after, const QString &id, double width, double height, const QString &align, const Style &style);
+/// Take the selected picture out, and its line when nothing else is on it.
+void takePicture(QTextCursor picture);
 /// The HTML that puts one in the text.
 QString pictureHtml(const QString &id, double width, double height);
 /// Whether stored HTML names this picture.
@@ -98,7 +104,7 @@ void insertFormula(QTextCursor &cursor, const QString &tex, bool ownLine, const 
 /// Formulas alone on their line stand in the middle.
 void centreFormulas(QTextDocument *doc);
 /// Keep only what the format allows (for pasted HTML).
-QString cleanPaste(const QString &html);
+QString cleanPaste(const QString &html, const QStringList &pictures = {}); // `pictures`: the ids of the <img> to keep
 /// Keep Arabic words joined where their format changes, by placing invisible joiners at the change.
 /// They exist only on screen: save() and plain() leave them out. Returns true when it changed something.
 bool join(QTextDocument *doc);

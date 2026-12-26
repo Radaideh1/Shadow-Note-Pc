@@ -2,6 +2,7 @@
 #include "pageview.h"
 #include "core/parallel.h"
 #include "markdown.h"
+#include "sysimage.h"
 #include "tables.h"
 #include "ui/equation.h"
 #include "ui/pickers.h"
@@ -12,9 +13,11 @@
 #include <QBuffer>
 #include <QClipboard>
 #include <QDateTime>
+#include <QDir>
 #include <QFileInfo>
 #include <QGraphicsScene>
 #include <QHBoxLayout>
+#include <QImageReader>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -242,6 +245,7 @@ void TextBox::focusOutEvent(QFocusEvent *e) {
     if (view) {
         view->commitTexts();
         view->m_textUndoPending = false;
+        view->updateBars();
         view->viewport()->update();
         emit view->stateChanged();
     }
@@ -265,6 +269,8 @@ static void toClipboard(QTextCursor c, bool cut) {
         }
     md->setHtml(rich::forClipboard(html, pictures));
     md->setData(kTextMime, html.toUtf8()); // for our own pages: nothing is lost on the way
+    if (records.size() == 1 && md->text().trimmed().isEmpty()) // a picture alone is one to other programs too
+        if (const QImage img = QImage::fromData(dataUrlBytes(records.first().toObject().value("src").toString())); !img.isNull()) md->setImageData(img);
     if (!records.isEmpty()) md->setData(kPicturesMime, QJsonDocument(records).toJson(QJsonDocument::Compact));
     QApplication::clipboard()->setMimeData(md);
     if (cut) c.removeSelectedText();
@@ -283,7 +289,11 @@ bool TextBox::sceneEvent(QEvent *e) {
             keyPressEvent(k);
             return true;
         }
-    return QGraphicsTextItem::sceneEvent(e);
+    const bool key = e->type() == QEvent::KeyPress;
+    const QPointer<PageView> page = view;
+    const bool taken = QGraphicsTextItem::sceneEvent(e);
+    if (key && page) page->updateBars(); // a picture may have been selected, or no longer be
+    return taken;
 }
 
 void TextBox::keyPressEvent(QKeyEvent *e) {
@@ -326,8 +336,8 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
     if (ctrlShift && key == Qt::Key_V) { view->paste(true); return; }
     if (e->matches(QKeySequence::Paste)) { view->paste(); return; }
     const bool redoKey = e->matches(QKeySequence::Redo) || (key == Qt::Key_Y && ctrl) || (key == Qt::Key_Z && ctrlShift);
-    if (redoKey && document()->isRedoAvailable()) { document()->redo(); return; }
-    if (!redoKey && e->matches(QKeySequence::Undo) && document()->isUndoAvailable()) { document()->undo(); return; }
+    if (redoKey && document()->isRedoAvailable()) { view->redoStep(); return; }
+    if (!redoKey && e->matches(QKeySequence::Undo) && document()->isUndoAvailable()) { view->undoStep(); return; }
     static const QHash<int, QPair<QString, QString>> quick{
         {Qt::Key_B, {"bold", {}}}, {Qt::Key_I, {"italic", {}}}, {Qt::Key_U, {"underline", {}}}, {Qt::Key_Period, {"bullets", {}}},
         {Qt::Key_Slash, {"numbers", {}}}, {Qt::Key_1, {"todo", {}}}, {Qt::Key_L, {"align", "left"}}, {Qt::Key_E, {"align", "center"}},
@@ -820,6 +830,169 @@ void PageView::lookPictures(TextBox *t, QTextDocument *doc) {
     rich::showPictures(doc, [t = QPointer<TextBox>(t)] { if (t) t->update(); });
 }
 
+TextBox *PageView::writingBox() const {
+    return m_lastBox && m_lastBox->view && m_scene.focusItem() == m_lastBox ? m_lastBox.data() : nullptr;
+}
+
+// ---------------------------------------------------------------- pictures in the words of a box
+
+PageView::InText PageView::pictureAt(TextBox *t, QPointF scene) const {
+    const QPointF local = t->mapFromScene(scene);
+    for (const rich::TextPicture &p : rich::pictures(t->document()))
+        if (p.rect.contains(local) && !rich::pictureOf(t->document(), p.id).isEmpty()) return {t, p, p.rect.translated(t->pos())};
+    return {};
+}
+
+PageView::InText PageView::pickedPicture() const {
+    TextBox *t = writingBox();
+    if (!t || m_readOnly) return {};
+    const QTextCursor c = t->textCursor();
+    if (c.selectionEnd() - c.selectionStart() != 1 || t->document()->characterAt(c.selectionStart()) != QChar::ObjectReplacementCharacter) return {};
+    for (const rich::TextPicture &p : rich::pictures(t->document()))
+        if (p.position == c.selectionStart() && !rich::pictureOf(t->document(), p.id).isEmpty()) return {t, p, p.rect.translated(t->pos())};
+    return {};
+}
+
+void PageView::pickPicture(const InText &p) {
+    if (!p) return;
+    p.box->setFocus(Qt::MouseFocusReason);
+    QTextCursor c(p.box->document());
+    c.setPosition(p.picture.position);
+    c.setPosition(p.picture.position + 1, QTextCursor::KeepAnchor);
+    p.box->setTextCursor(c);
+    emit stateChanged();
+}
+
+PageView::Drop PageView::dropAt(QPointF scene) const {
+    for (TextBox *t : std::as_const(m_boxes)) {
+        if (!t->sceneBoundingRect().adjusted(-6, -6, 6, 6).contains(scene)) continue;
+        auto *layout = t->document()->documentLayout();
+        const QPointF local = t->mapFromScene(scene);
+        const QTextBlock b = t->document()->findBlock(std::max(0, layout->hitTest(local, Qt::FuzzyHit)));
+        const QRectF r = layout->blockBoundingRect(b).translated(t->pos());
+        const bool after = scene.y() > r.center().y();
+        const double y = after ? r.bottom() : r.top();
+        return {t, b.blockNumber(), after, QLineF(r.left(), y, r.right(), y)};
+    }
+    return {};
+}
+
+void PageView::oneStep(const QList<TextBox *> &boxes, const std::function<void()> &change) {
+    pushUndo();
+    m_textUndoPending = true; // the step is there already
+    change();
+    commitTexts();
+    // undone in one of the boxes alone, a picture would be there twice or nowhere
+    for (TextBox *t : boxes) t->document()->clearUndoRedoStacks();
+    m_textUndoPending = false;
+    placeImages();
+    markDirty();
+    updateBars();
+    viewport()->update();
+    emit stateChanged();
+}
+
+void PageView::movePicture(const InText &from, const Drop &to) {
+    QTextDocument *doc = from.box->document(), *into = to.box->document();
+    QTextCursor pic(doc);
+    pic.setPosition(from.picture.position);
+    const QTextBlock line = pic.block(), other = into->findBlockByNumber(to.line);
+    const bool alone = rich::plain(line.text()).trimmed().size() == 1;
+    if (!other.isValid() || (doc == into && alone && (other == line || (to.after ? other.next() == line : other.previous() == line)))) return; // it is there
+    pic.setPosition(from.picture.position + 1, QTextCursor::KeepAnchor);
+    const QTextCharFormat cf = pic.charFormat();
+    const double w = cf.doubleProperty(rich::PictureWidthProp), h = cf.doubleProperty(rich::PictureHeightProp);
+    const QString id = from.picture.id, align = alone ? line.blockFormat().stringProperty(rich::AlignProp) : QString();
+    QTextCursor at(other);
+    TextBox *box = to.box;
+    auto put = [&] { rich::setPicture(at, to.after, id, w, h, align, textStyle(box)); };
+    if (doc == into) {
+        QTextCursor step(doc);
+        step.beginEditBlock();
+        put();
+        rich::takePicture(pic);
+        step.endEditBlock();
+    } else {
+        const QJsonObject o = rich::pictureOf(doc, id);
+        oneStep({from.box, box}, [&] {
+            rich::givePicture(into, o);
+            lookPictures(box, into);
+            put();
+            rich::takePicture(pic);
+        });
+    }
+    for (const rich::TextPicture &p : rich::pictures(into)) if (p.id == id) pickPicture({box, p, {}});
+}
+
+void PageView::takeOut(const InText &from, QPointF at) {
+    QJsonObject o = rich::pictureOf(from.box->document(), from.picture.id);
+    o.remove("in");
+    o.insert("x", std::round(std::max(0.0, at.x())));
+    o.insert("y", std::round(std::max(0.0, at.y())));
+    o.insert("w", std::round(from.rect.width()));
+    o.insert("h", std::round(from.rect.height()));
+    oneStep({from.box}, [&] {
+        QTextCursor c(from.box->document());
+        c.setPosition(from.picture.position);
+        c.setPosition(from.picture.position + 1, QTextCursor::KeepAnchor);
+        rich::takePicture(c);
+        m_scene.clearFocus(); // what was written is kept now, without the picture
+        if (const int i = imageIndex(from.picture.id); i >= 0) m_data.images.removeAt(i);
+        m_data.images << o;
+    });
+    m_selImage = from.picture.id;
+    updateBars();
+    viewport()->update();
+}
+
+void PageView::pictureOutOfText() {
+    if (const InText p = pickedPicture()) takeOut(p, p.rect.topLeft());
+}
+
+void PageView::pictureIntoText() {
+    const int i = imageIndex(m_selImage);
+    if (i < 0 || m_readOnly || standsInText(m_data.images.at(i))) return;
+    QJsonObject o = m_data.images.at(i);
+    const QString id = o.value("id").toString();
+    const QRectF r = imageRect(o);
+    for (const char *k : {"lock", "back"}) o.remove(QLatin1String(k));
+    o.insert("r", 0);
+    TextBox *box = nullptr; // the one it covers most
+    double most = 0;
+    for (TextBox *t : std::as_const(m_boxes)) {
+        const QRectF both = t->sceneBoundingRect().adjusted(-12, -12, 12, 12).intersected(r);
+        if (both.width() * both.height() > most) { most = both.width() * both.height(); box = t; }
+    }
+    const double w = o.value("w").toDouble(), h = o.value("h").toDouble();
+    if (box) {
+        const Drop to = dropAt({std::clamp(r.center().x(), box->sceneBoundingRect().left() + 1, box->sceneBoundingRect().right() - 1),
+                                std::clamp(r.top(), box->sceneBoundingRect().top() + 1, box->sceneBoundingRect().bottom() - 1)});
+        if (!to.box) return;
+        box = to.box;
+        oneStep({box}, [&] {
+            m_data.images.removeAt(i);
+            rich::givePicture(box->document(), o);
+            lookPictures(box, box->document());
+            rich::setPicture(QTextCursor(box->document()->findBlockByNumber(to.line)), to.after, id, w, h, {}, textStyle(box));
+        });
+    } else {
+        pushUndo();
+        const QString in = newId();
+        o.insert("in", in);
+        m_data.images[i] = o;
+        m_data.blocks << QJsonObject{{"id", in}, {"x", std::round(r.x())}, {"y", std::round(r.y())}, {"w", std::round(std::max(460.0, w))},
+                                     {"html", "<div dir=\"ltr\">" + rich::pictureHtml(id, w, h) + "</div><div dir=\"auto\"><br></div>"}};
+        box = addTextItem(m_data.blocks.last());
+        m_edited.insert(in);
+        placeImages();
+        markDirty();
+    }
+    m_selImage.clear();
+    for (const rich::TextPicture &p : rich::pictures(box->document())) if (p.id == id) pickPicture({box, p, {}});
+    updateBars();
+    viewport()->update();
+}
+
 void PageView::styleTextBox(TextBox *t) {
     t->setTextInteractionFlags(m_readOnly ? Qt::NoTextInteraction : Qt::TextEditorInteraction);
 }
@@ -958,7 +1131,8 @@ void PageView::restoreData(const PageData &d) {
     m_edited.clear();
     // a drag in progress was about things that are gone now
     if (m_act == Act::MoveSel || m_act == Act::MoveImage || m_act == Act::SizeImage || m_act == Act::TurnImage
-        || m_act == Act::MoveBlock || m_act == Act::SizeBlock || m_act == Act::PressBlock)
+        || m_act == Act::MoveBlock || m_act == Act::SizeBlock || m_act == Act::PressBlock || m_act == Act::PressPicture
+        || m_act == Act::MovePicture || m_act == Act::SizePicture)
         m_act = Act::None;
     m_selOffset = {};
     m_erasedSomething = false;
@@ -972,6 +1146,39 @@ void PageView::undo() {
     m_redo << m_data;
     m_scene.clearFocus();
     restoreData(m_undo.takeLast());
+}
+
+/// One step in the text that can be seen: giving new lines their ids while saving is a step of its own to Qt.
+static void stepIn(QTextDocument *doc, bool back) {
+    auto look = [doc] {
+        QList<std::pair<QString, QTextFormat>> out;
+        for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
+            QTextBlockFormat bf = b.blockFormat();
+            bf.clearProperty(rich::IdProp);
+            out << std::pair<QString, QTextFormat>(QString(), bf);
+            for (auto it = b.begin(); !it.atEnd(); ++it) out << std::pair<QString, QTextFormat>(it.fragment().text(), it.fragment().charFormat());
+        }
+        return out;
+    };
+    const auto was = look();
+    do {
+        if (back) doc->undo();
+        else doc->redo();
+    } while ((back ? doc->isUndoAvailable() : doc->isRedoAvailable()) && look() == was);
+}
+
+void PageView::undoStep() {
+    TextBox *t = writingBox();
+    if (!t || m_readOnly || !t->document()->isUndoAvailable()) { undo(); return; }
+    stepIn(t->document(), true);
+    updateBars();
+}
+
+void PageView::redoStep() {
+    TextBox *t = writingBox();
+    if (!t || m_readOnly || !t->document()->isRedoAvailable()) { redo(); return; }
+    stepIn(t->document(), false);
+    updateBars();
 }
 
 void PageView::redo() {
@@ -1336,6 +1543,8 @@ void PageView::insertHtml(const QString &html, QPointF at, double width) {
     if (html.isEmpty()) {
         t->setFocus();
         m_textUndoPending = true; // the undo step for the new box is already there
+    } else {
+        commitTexts(); // as it will be stored: an undo step taken next holds that, with the ids of its lines
     }
     markDirty();
 }
@@ -1438,8 +1647,8 @@ bool PageView::startTyping(QKeyEvent *e) {
     return true;
 }
 
-void PageView::insertImage(const QImage &source, QPointF at) {
-    if (m_id.isEmpty() || m_readOnly || source.isNull()) return;
+/// A picture as it is kept: not larger than needed, under a new id, without a place.
+QJsonObject PageView::pictureRecord(const QImage &source) const {
     QImage img = source;
     if (std::max(img.width(), img.height()) > 1600)
         img = img.scaled(1600, 1600, Qt::KeepAspectRatio, Qt::SmoothTransformation);
@@ -1449,17 +1658,52 @@ void PageView::insertImage(const QImage &source, QPointF at) {
     // small pictures (and those with transparency) stay PNG
     const bool png = img.hasAlphaChannel() || img.width() * img.height() < 300000;
     img.save(&buf, png ? "PNG" : "JPG", png ? -1 : 86);
-    const double w = std::min<double>(620, img.width()), h = w * img.height() / img.width();
+    const double w = std::min<double>(620, img.width()), h = std::max(1.0, w * img.height() / img.width());
+    return {{"id", newId()}, {"w", std::round(w)}, {"h", std::round(h)}, {"r", 0},
+            {"src", QString("data:image/%1;base64,").arg(png ? "png" : "jpeg") + QString::fromLatin1(bytes.toBase64())}};
+}
+
+void PageView::insertImage(const QImage &source, QPointF at, TextBox *writing) {
+    if (m_id.isEmpty() || m_readOnly || source.isNull()) return;
+    QJsonObject o = pictureRecord(source);
+    const QString id = o.value("id").toString();
+    double w = o.value("w").toDouble(), h = o.value("h").toDouble();
+    Drop to;
+    if (at.x() >= 0) to = dropAt(at);
+    else if (!writing) writing = writingBox();
+    if (at.x() < 0 && !writing && m_caret) { // where one was about to write: the box begins with it
+        const QPointF spot = *m_caret;
+        const QString dir = std::exchange(m_nextDir, {});
+        const double wide = std::max(460.0, w);
+        insertHtml({}, dir == "rtl" ? QPointF(std::max(0.0, spot.x() - wide), spot.y()) : spot, wide);
+        if (!dir.isEmpty()) formatText("dir", dir);
+        writing = m_lastBox;
+    }
+    if (TextBox *t = to.box ? to.box.data() : writing) {
+        QTextDocument *doc = t->document();
+        QTextCursor c = to.box ? QTextCursor(doc->findBlockByNumber(to.line)) : t->textCursor();
+        // as wide as there is room for: in a table, that is its cell
+        const double room = std::max(24.0, doc->documentLayout()->blockBoundingRect(c.block()).width());
+        if (w > room) { h = h * room / w; w = room; }
+        rich::givePicture(doc, o);
+        lookPictures(t, doc);
+        if (to.box) rich::setPicture(c, to.after, id, w, h, {}, textStyle(t));
+        else rich::insertPicture(c, id, w, h, textStyle(t));
+        t->setFocus();
+        t->setTextCursor(c);
+        updateBars();
+        viewport()->update();
+        emit stateChanged();
+        return;
+    }
     if (at.x() < 0) {
         const QPointF mid = mapToScene(viewport()->rect().center());
         at = {std::max(0.0, mid.x() - w / 2), std::max(0.0, mid.y() - h / 2)};
     }
     pushUndo();
-    const QString id = newId();
-    m_data.images << QJsonObject{{"id", id}, {"x", std::round(at.x())}, {"y", std::round(at.y())},
-                                 {"w", std::round(w)}, {"h", std::round(h)}, {"r", 0},
-                                 {"src", QString("data:image/%1;base64,").arg(png ? "png" : "jpeg")
-                                             + QString::fromLatin1(bytes.toBase64())}};
+    o.insert("x", std::round(at.x()));
+    o.insert("y", std::round(at.y()));
+    m_data.images << o;
     placeImages();
     markDirty();
     if (m_tools->tool == Tool::Type) m_selImage = id;
@@ -1467,10 +1711,12 @@ void PageView::insertImage(const QImage &source, QPointF at) {
     viewport()->update();
 }
 
-bool PageView::insertImageFile(const QString &path) {
-    const QImage img(path);
+bool PageView::insertImageFile(const QString &path, TextBox *writing) {
+    QImage img(path);
+    if (img.isNull())
+        if (QFile f(path); f.size() < 200'000'000 && f.open(QIODevice::ReadOnly)) img = systemImage(f.readAll());
     if (img.isNull()) { emit toast("That file is not a picture"); return false; }
-    insertImage(img);
+    insertImage(img, {-1, -1}, writing);
     return true;
 }
 
@@ -1602,6 +1848,41 @@ void PageView::pasteLink() {
     insertHtml(html, newSpot(), 260);
 }
 
+/// The pictures that came along with copied HTML: written into it, or as files that Word, OneNote and others leave in the
+/// folder for passing things. Nothing is fetched from the network, and no other file is read.
+static QString givenPictures(const QString &html, double room, const std::function<QJsonObject(const QImage &)> &record, QList<QJsonObject> *out) {
+    static const QRegularExpression tag("<img\\b[^>]*>", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression source("\\bsrc\\s*=\\s*(\"([^\"]*)\"|'([^']*)')", QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression width("\\bwidth\\s*=\\s*[\"']?([\\d.]+)(?![\\d.%])", QRegularExpression::CaseInsensitiveOption);
+    const QString passing = QFileInfo(QDir::tempPath()).canonicalFilePath() + '/';
+    QString made;
+    qsizetype from = 0;
+    for (auto it = tag.globalMatch(html); it.hasNext() && out->size() < 60;) {
+        const auto m = it.next();
+        const auto s = source.match(m.captured());
+        QString src = s.captured(2) + s.captured(3);
+        QImage img;
+        if (src.startsWith("data:image/", Qt::CaseInsensitive)) {
+            img = QImage::fromData(dataUrlBytes(src));
+        } else if (src.startsWith("file:", Qt::CaseInsensitive)) {
+            const QString path = QDir::fromNativeSeparators(QUrl(src.replace("&amp;", "&")).toLocalFile());
+            if (path.startsWith("//")) continue; // on another computer: not even looked for
+            const QFileInfo f(path);
+            if (f.canonicalFilePath().startsWith(passing, Qt::CaseInsensitive)) img = QImage(f.canonicalFilePath());
+        }
+        if (img.isNull()) continue;
+        QJsonObject o = record(img);
+        double w = o.value("w").toDouble(), h = o.value("h").toDouble();
+        if (const double said = width.match(m.captured()).captured(1).toDouble(); said >= 8) { h = h * said / w; w = said; }
+        if (w > room) { h = h * room / w; w = room; }
+        *out << o;
+        made += QStringView(html).mid(from, m.capturedStart() - from);
+        made += rich::pictureHtml(o.value("id").toString(), w, std::max(1.0, h));
+        from = m.capturedEnd();
+    }
+    return made + html.mid(from);
+}
+
 void PageView::paste(bool plain) {
     if (m_id.isEmpty() || m_readOnly) return;
     const QMimeData *m = QApplication::clipboard()->mimeData();
@@ -1664,6 +1945,14 @@ void PageView::paste(bool plain) {
     }
     if (!clipboardLink().isEmpty()) { pasteLink(); return; }
     const QString text = m->text();
+    if (t && !plain && !m->hasFormat(kTextMime)) { // pictures without words go in as pictures
+        if (m->hasImage() && text.trimmed().isEmpty()) { insertImage(qvariant_cast<QImage>(m->imageData()), {-1, -1}, t); return; }
+        const QList<QUrl> files = m->urls();
+        if (!files.isEmpty() && std::all_of(files.begin(), files.end(), [](const QUrl &u) { return u.isLocalFile() && !QImageReader::imageFormat(u.toLocalFile()).isEmpty(); })) {
+            for (const QUrl &u : files) insertImageFile(u.toLocalFile(), t);
+            return;
+        }
+    }
     QString html;
     QList<QJsonObject> pictures; // in the text, each under a new id
     if (plain) html = md::plainToHtml(text);
@@ -1681,7 +1970,12 @@ void PageView::paste(bool plain) {
         // Markdown and LaTeX, as ChatGPT and others give them, unless the page they were copied from has them drawn already
         static const QRegularExpression drawn("<(h[1-6]|b|strong|li|table|math|blockquote|pre)[\\s>]|class=\"[^\"]*katex|data-math=", QRegularExpression::CaseInsensitiveOption);
         const bool written = md::looksLike(text);
-        if (m->hasHtml() && !(written && !m->html().contains(drawn))) html = rich::cleanPaste(m->html());
+        if (m->hasHtml() && !(written && !m->html().contains(drawn))) {
+            const QString own = givenPictures(m->html(), t ? t->textWidth() : 620, [this](const QImage &i) { return pictureRecord(i); }, &pictures);
+            QStringList ids;
+            for (const QJsonObject &o : std::as_const(pictures)) ids << o.value("id").toString();
+            html = rich::cleanPaste(own, ids);
+        }
         if (html.isEmpty()) html = written ? md::toHtml(text) : md::plainToHtml(text);
     }
     if (html.isEmpty()) return;
@@ -1705,6 +1999,8 @@ void PageView::paste(bool plain) {
         if (TextBox *made = m_boxes.value(m_data.blocks.last().value("id").toString())) {
             for (const QJsonObject &o : std::as_const(pictures)) rich::givePicture(made->document(), o);
             lookPictures(made, made->document());
+            m_edited.insert(made->id());
+            commitTexts();
             widenFor(made);
         }
     }
@@ -1819,7 +2115,16 @@ void PageView::buildBars() {
     m_lockBtn = barButton(m_imgBar, "Lock", "Lock in place", [change] {
         change([](QJsonObject &o) { o.insert("lock", o.value("lock").toInt() ? 0 : 1); });
     });
+    barButton(m_imgBar, "Into the text", "Make it part of the text box under it, or of a new one", [this] { pictureIntoText(); });
     barButton(m_imgBar, "Delete", "Delete (Del)", [this] { deleteSelection(); });
+
+    m_txtBar = makeBar(viewport());
+    for (const auto &[text, side] : {std::pair{"Left", "left"}, {"Middle", "center"}, {"Right", "right"}})
+        barButton(m_txtBar, text, "Where it stands on its line", [this, side = QString(side)] { formatText("align", side); updateBars(); viewport()->update(); });
+    barButton(m_txtBar, "Out of the text", "Put it on the page by itself", [this] { pictureOutOfText(); });
+    barButton(m_txtBar, "Delete", "Delete (Del)", [this] {
+        if (const InText p = pickedPicture()) { rich::takePicture(p.box->textCursor()); updateBars(); }
+    });
 
     m_blkBar = makeBar(viewport());
     barButton(m_blkBar, "Delete box", "Delete (Del)", [this] { deleteSelection(); });
@@ -1865,6 +2170,8 @@ void PageView::updateBars() {
     } else {
         m_imgBar->hide();
     }
+    if (const InText p = m_act == Act::None ? pickedPicture() : InText()) place(m_txtBar, p.rect);
+    else m_txtBar->hide();
     if (m_boxes.contains(m_selBlock) && m_act == Act::None) place(m_blkBar, m_boxes.value(m_selBlock)->sceneBoundingRect());
     else m_blkBar->hide();
     updatePill();
@@ -2069,7 +2376,7 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     if (m_pdfPage) return;
     g->fillRect(area, paperColor());
     g->setRenderHint(QPainter::Antialiasing, false);
-    paintRules(*g, area, m_paper, false);
+    paintRules(*g, area, m_paper, paperColor(), false);
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
         const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));

@@ -406,8 +406,8 @@ void MainWindow::buildRibbon() {
 
     // undo and redo stay at the left of every tab
     row = outer;
-    button("undo", "undo", {}, "Undo (Ctrl+Z)", [this] { view()->undo(); });
-    button("redo", "redo", {}, "Redo (Ctrl+Y)", [this] { view()->redo(); });
+    button("undo", "undo", {}, "Undo (Ctrl+Z)", [this] { view()->undoStep(); });
+    button("redo", "redo", {}, "Redo (Ctrl+Y)", [this] { view()->redoStep(); });
     outer->addWidget(separator());
     outer->addWidget(m_stack, 1);
 
@@ -510,8 +510,9 @@ void MainWindow::buildRibbon() {
     page();
     button({}, "textbox", "Text box", "Text box", [this] { view()->insertTextBox(); });
     button({}, "picture", "Picture", "Insert a picture", [this] {
-        const QStringList files = QFileDialog::getOpenFileNames(this, "Pictures", {}, "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.webp)");
-        for (const QString &f : files) view()->insertImageFile(f);
+        const QPointer<TextBox> writing = view()->writingBox(); // the dialog takes the cursor away
+        const QStringList files = QFileDialog::getOpenFileNames(this, "Pictures", {}, "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.svg *.tif *.tiff *.emf *.wmf *.heic)");
+        for (const QString &f : files) view()->insertImageFile(f, writing);
     });
     auto *pdf = button({}, "pdf", "PDF", "Insert a PDF", [] {});
     connect(pdf, &QToolButton::clicked, this, [this, pdf] {

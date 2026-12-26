@@ -25,7 +25,7 @@ There are two kinds of record, both JSON objects with a string `id` (`[A-Za-z0-9
 ### Doc (the content of one page; same `id` as its page item)
 | field | type | meaning |
 |---|---|---|
-| `paper` | object | `rule`, `color`, `a4`, `orient` (`p`/`l`), `margin`, `bg`; from OneNote also `gap` (exact distance between the rules) and `line` (their exact colour) |
+| `paper` | object | `rule`, `color`, `a4`, `orient` (`p`/`l`), `margin`, `bg`; from OneNote also `gap` (exact distance between the rules) and `line` (their exact colour, used only while its lightness is within 0.5 of the page's; otherwise `color` counts) |
 | `strokes` | array | ink, see below |
 | `blocks` | array | text boxes `{id, x, y, w, html, fs?, lh?}` — from OneNote: `fs` = letter size where none is written (18 without it), `lh` = least line height (0 = as the font has it) |
 | `images` | array | `{id, x, y, w, h, r, back, src, tpl?, keep?, lock?, name?, in?}` — `src` is a data URL. `in` = id of the text box whose words it stands in: that box's `html` has `<img data-id="x-ID" width height>` (never the data) where it goes, and this version draws it there. `x, y, w, h` are kept up to date, so a version that does not know `in` shows it at the same place; when the box no longer names it, it is an ordinary picture |
@@ -53,7 +53,7 @@ Allowed tags: `b strong i em u s strike del code pre a ul ol li p div br h1 h2 h
 mark hr table thead tbody tr td th`. To-do: `<span class="todo" data-on="0|1">`. Page link:
 `<a class="nlink" data-p="pageId" data-b="blockId">`.
 
-A picture among the words: `<img data-id="x-ID" width="…" height="…">`, see `images`. Without a record of that id it only keeps room (for ink).
+A picture among the words: `<img data-id="x-ID" width="…" height="…">`, see `images`. Without a record of that id it only keeps room (for ink). It normally stands on a line of its own, with the direction and `text-align` of that line saying at which side.
 
 Formulas are plain text, `\(LaTeX\)` in a line or `\[LaTeX\]` on a line of its own; apps that do not draw them show the LaTeX.
 Several spaces in a row, and spaces at the ends of a line, are written with `&nbsp;`.

@@ -1,5 +1,6 @@
 // What the objects of a page mean is in [MS-ONE]; ink is not described there and was worked out from real pages.
 #include "onenote.h"
+#include "sysimage.h"
 #include "core/library.h"
 #include "ink.h"
 #include "onestore.h"
@@ -28,7 +29,7 @@ enum Kind : quint32 {
 enum Prop : quint32 {
     Bold = 0x1C04, Italic = 0x1C05, Underline = 0x1C06, Strike = 0x1C07, Super = 0x1C08, Sub = 0x1C09, Font = 0x1C0A, FontSize = 0x1C0B, FontColor = 0x1C0C,
     Highlight = 0x1C0D, BodyAlign = 0x1C13, OffsetX = 0x1C14, OffsetY = 0x1C15, NumberFormat = 0x1C1A, MaxWidth = 0x1C1B, MaxHeight = 0x1C1C, Content = 0x1C1F,
-    Children = 0x1C20, Words = 0x1C22, ListNodes = 0x1C26, ElementRtl = 0x1C34, Picture = 0x1C3F, Background = 0x1D13, ListRestart = 0x1CB7,
+    Children = 0x1C20, Words = 0x1C22, ListNodes = 0x1C26, ElementRtl = 0x1C34, Picture = 0x1C3F, WebPicture = 0x34C8, Background = 0x1D13, ListRestart = 0x1CB7,
     RuleShown = 0x1CD3, RuleSpacing = 0x1CD4, RuleColor = 0x1CD5, UsualWidth = 0x1CDB, CachedTitle = 0x1CF3, TitlePart = 0x1D5F, Created = 0x1D09,
     PageColor = 0x1D2A, SpacesOfSeries = 0x1D63, BordersShown = 0x1D5E, ColumnWidths = 0x1D66, FileName = 0x1D9C, RunEnds = 0x1E12, RunFormats = 0x1E13,
     IsLink = 0x1E14, Hidden = 0x1E16, LinkUrl = 0x1E20, CellColor = 0x1E26, InkScaleX = 0x1C46, InkScaleY = 0x1C47, ParagraphStyle = 0x342C,
@@ -229,14 +230,31 @@ private:
     QJsonObject image(const Object &o) {
         QByteArray bytes;
         QString ext;
-        for (const Id &id : o.props.ids(Picture))
-            if (const Object *f = m->at(id)) { bytes = m_store.fileOf(*f); ext = f->ext; }
+        // the picture, or the copy kept for the web when that is all there is, or all that can be read
+        QImage decoded;
+        for (const quint32 which : {quint32(Picture), quint32(WebPicture)})
+            for (const Id &id : o.props.ids(which)) {
+                const Object *f = m->at(id);
+                const QByteArray b = f ? m_store.fileOf(*f) : QByteArray();
+                if (b.isEmpty() || !bytes.isEmpty()) continue;
+                ext = f->ext;
+                if (!b.startsWith("\x89PNG") && !b.startsWith("\xFF\xD8")) {
+                    decoded = QImage::fromData(b);
+                    if (decoded.isNull()) decoded = systemImage(b);
+                    if (decoded.isNull()) continue;
+                }
+                bytes = b;
+            }
+        if (bytes.isEmpty()) {
+            lost(ext.isEmpty() ? QString("a picture whose data is not in the file (its place is empty)")
+                               : "a picture of a kind that cannot be shown (" + ext + "; its place is empty)");
+            return {};
+        }
         QString mime;
         if (bytes.startsWith("\x89PNG")) mime = "png";
         else if (bytes.startsWith("\xFF\xD8")) mime = "jpeg";
         else {
-            QImage img = QImage::fromData(bytes);
-            if (img.isNull()) { lost("a picture of a kind that cannot be shown" + (ext.isEmpty() ? QString() : " (" + ext + ')')); return {}; }
+            const QImage &img = decoded;
             QByteArray png;
             QBuffer to(&png);
             to.open(QIODevice::WriteOnly);

@@ -96,8 +96,8 @@ static QPixmap sheet(const QJsonObject &paper, const QColor &bg, const QSize &si
     g.setRenderHint(QPainter::Antialiasing, false);
     // a piece of the real page, shrunk so a few lines show, drawn stronger to be seen at this size
     g.scale(0.55, 0.55);
-    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, true);
-    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, true);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true);
+    paintRules(g, QRectF(0, 0, size.width() / 0.55, size.height() / 0.55), paper, bg, true);
     g.resetTransform();
     g.setClipping(false);
     g.setRenderHint(QPainter::Antialiasing);

@@ -34,8 +34,8 @@ QRectF imageRect(const QJsonObject &o); // bounding box, rotation included
 /// A picture that stands in the words of a text box ("in" names the box): the text draws it, and moves it.
 inline bool standsInText(const QJsonObject &image) { return !image.value("in").toString().isEmpty(); }
 
-/// Rule lines (and margin) inside `area`.
-void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, bool printing);
+/// Rule lines (and margin) inside `area`, on a page coloured `page`.
+void paintRules(QPainter &g, const QRectF &area, const QJsonObject &paper, const QColor &page, bool printing);
 struct Picture; // a decoded picture or template
 /// The decoded form of a picture record, shared and held to a budget. `light`: the page is light (templates turn dark).
 /// Read in full, at once: for printing and for small copies.
