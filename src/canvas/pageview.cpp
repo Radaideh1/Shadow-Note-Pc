@@ -685,18 +685,16 @@ void PageView::rebuild() {
         layoutBoard(true); // now that the text boxes have their real heights
 
         if (!m_pdfPage) {
-            const bool a4 = m_paper.value("a4").toBool();
-            const QPointF at = a4 ? QPointF(104, 56) : QPointF(64, 22);
             m_title = m_scene.addText({});
             QFont f(qApp->font().family());
             f.setPixelSize(28);
             f.setWeight(QFont::DemiBold);
             m_title->setFont(f);
             m_title->document()->setDocumentMargin(0);
-            m_title->setTextWidth(a4 ? 560 : 700);
+            m_title->setTextWidth(700);
             m_title->setDefaultTextColor(inkColor());
             m_title->setPlainText(m_lib->item(m_id).value("title").toString());
-            m_title->setPos(at);
+            m_title->setPos(64, 22);
             m_title->setZValue(6);
             m_title->setTextInteractionFlags(m_readOnly ? Qt::NoTextInteraction : Qt::TextEditorInteraction);
             connect(m_title->document(), &QTextDocument::contentsChanged, this, [this] {
@@ -735,10 +733,10 @@ void PageView::placeDate() {
     emit stateChanged();
 }
 
-// The title and the date: no rule lines there. On sheets only the first one has a title.
+// The title and the date: no rule lines there.
 QRectF PageView::headArea() const {
     if (!m_date) return {};
-    return {0, 0, m_paper.value("a4").toBool() ? a4Cell(m_paper).width() : 1e7, m_date->sceneBoundingRect().bottom() + 6};
+    return {0, 0, 1e7, m_date->sceneBoundingRect().bottom() + 6};
 }
 
 void PageView::layoutBoard(bool onlyGrow) {
@@ -1230,6 +1228,13 @@ void PageView::inkChanged(const QRectF &area) {
 
 void PageView::setPaper(const QString &key, const QJsonValue &v) {
     if (m_id.isEmpty() || m_readOnly) return;
+    if (key == "a4") { // only a drawing laid on the page: nothing on it moves, is let go or stops being typed in
+        m_paper.insert(key, v);
+        markDirty();
+        viewport()->update();
+        emit stateChanged();
+        return;
+    }
     commitTexts();
     m_paper.insert(key, v);
     if (key == "rule") m_paper.remove("gap"); // ours, no longer the one that came with the page

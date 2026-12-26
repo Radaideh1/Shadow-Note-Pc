@@ -428,6 +428,38 @@ int main(int argc, char **argv) {
         "height=\"100\" fill=\"none\" stroke=\"#e9e9ec\" stroke-width=\"3\"/><text x=\"60\" y=\"68\" fill=\"#e9e9ec\" "
         "font-size=\"20\">AND</text></svg>").toBase64()), 200, 120, false);
     check(count("images") == 1, "template placed");
+    {
+        // where everything is, and what the page looks like
+        auto places = [&] {
+            QStringList l;
+            for (QGraphicsItem *i : view->scene()->items()) {
+                const QRectF r = i->sceneBoundingRect();
+                l << QString("%1 %2 %3 %4 %5").arg(i->type()).arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height());
+            }
+            l.sort();
+            return l << QString::number(view->zoom()) << QString::number(view->verticalScrollBar()->value()) << QString::number(view->horizontalScrollBar()->value());
+        };
+        auto look = [&] { QTest::qWait(60); return view->viewport()->grab().toImage(); };
+        view->setPaper("a4", false);
+        const double zoom = view->zoom();
+        const QPoint scrolled(view->horizontalScrollBar()->value(), view->verticalScrollBar()->value());
+        view->setZoom(0.4); // several sheets
+        const QStringList before = places();
+        const QImage plain = look();
+        view->setPaper("a4", true);
+        const QStringList with = places();
+        const QImage guides = look();
+        int other = 0;
+        for (int y = 0; y < plain.height(); ++y)
+            for (int x = 0; x < plain.width(); ++x) other += plain.pixel(x, y) != guides.pixel(x, y);
+        check(with == before, "the A4 guides move nothing on the page");
+        check(other > 0 && other < plain.width() * plain.height() / 50, QString("they only add their lines and numbers (%1 dots)").arg(other));
+        view->setPaper("a4", false);
+        check(look() == plain && places() == before, "and leave nothing behind when they are put away");
+        view->setZoom(zoom);
+        view->horizontalScrollBar()->setValue(scrolled.x()); // what follows is written where it is on screen
+        view->verticalScrollBar()->setValue(scrolled.y());
+    }
     view->setPaper("a4", true);
     check(doc().value("paper").toObject().value("a4").toBool(), "paper setting saved");
     check(tool("Type"), "back to Type");
