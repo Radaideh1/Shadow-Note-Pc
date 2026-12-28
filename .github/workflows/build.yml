@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -107,3 +108,29 @@ jobs:
         with:
           name: ShadowNote-linux
           path: ShadowNote-x86_64.AppImage
+
+  # a tag such as v1.0.0 puts both programs on the Releases page, once every test has passed
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ShadowNote-windows
+          path: ShadowNote
+      - uses: actions/download-artifact@v4
+        with:
+          name: ShadowNote-linux
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -f ShadowNote/ShadowNote.exe
+          zip -qr ShadowNote-windows.zip ShadowNote
+          chmod +x ShadowNote-x86_64.AppImage
+          gh release create "$GITHUB_REF_NAME" ShadowNote-windows.zip ShadowNote-x86_64.AppImage \
+            --verify-tag --title "Shadow Note ${GITHUB_REF_NAME#v}" --notes-file docs/RELEASE.md
