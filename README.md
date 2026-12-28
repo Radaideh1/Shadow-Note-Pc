@@ -31,18 +31,18 @@ You can use the PC app alone. The iPad is optional.
 
 ## Install on Windows
 
-You need 64-bit Windows 10 or 11, and a free GitHub account for the download. You do not need Visual Studio, Qt or any
-other developer tool.
+**[Download Shadow Note for Windows](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-windows.zip)**
+(ZIP file, about 33 MB, for 64-bit Windows 10 or 11)
+
+You do not need a GitHub account, Visual Studio, Qt or any other developer tool.
 
 > **Do not use the green Code button.** *Code › Download ZIP* gives you the source code, not the app.
 
-1. Sign in to [GitHub](https://github.com/login). Without signing in, the download is not clickable.
-2. Open the [list of finished builds](https://github.com/Radaideh1/Shadow-Note-Pc/actions/workflows/build.yml?query=branch%3Amain+is%3Asuccess)
-   and click the **first one** in the list.
-3. Scroll down to **Artifacts** and click **ShadowNote-windows**. A ZIP file of about 33 MB is downloaded.
-4. Right-click the ZIP file, choose **Extract All**, and extract it to a folder you will keep, such as `Documents\ShadowNote`.
+1. Click the download link above.
+2. Right-click the ZIP file, choose **Extract All**, and extract it to a place you will keep, such as your `Documents` folder.
    Do not run the app from inside the ZIP file.
-5. Open the extracted folder and double-click **ShadowNote.exe**. Keep all the other files next to it, because the app needs them.
+3. Open the extracted **ShadowNote** folder and double-click **ShadowNote.exe**. Keep all the other files next to it, because
+   the app needs them.
 
 Windows may show *"Windows protected your PC"*, because the app is not signed with a paid certificate. If you downloaded it from
 this page, click **More info › Run anyway**.
@@ -51,15 +51,17 @@ The app is now ready to use. To sync an iPad, continue with [Connect your iPad](
 
 ## Install on Linux
 
-1. Follow steps 1 to 3 above, but download **ShadowNote-linux**.
-2. Extract the ZIP file, then run these commands in that folder:
+**[Download Shadow Note for Linux](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-x86_64.AppImage)**
+(AppImage, about 42 MB, 64-bit)
+
+Run these commands in the folder where you downloaded it:
 
 ```sh
 chmod +x ShadowNote-x86_64.AppImage
 ./ShadowNote-x86_64.AppImage
 ```
 
-The app is built and tested on Ubuntu 22.04 (64-bit).
+The app is built and tested on Ubuntu 22.04.
 
 ## Connect your iPad
 
@@ -130,9 +132,7 @@ From now on, syncing is automatic. If the PC is off, keep writing: the iPad save
 
 | Problem | What to do |
 |---|---|
-| The download is not clickable | Sign in to GitHub first. |
-| There is no **Artifacts** section, or it says *expired* | Downloads are kept for 90 days. Choose a newer build. If there is none, [open an issue](https://github.com/Radaideh1/Shadow-Note-Pc/issues). |
-| There is no `ShadowNote.exe` in the folder | You probably downloaded the source code. Download **ShadowNote-windows** from **Artifacts** instead. |
+| There is no `ShadowNote.exe` in the folder | You probably downloaded the source code. Use the download link in [Install on Windows](#install-on-windows) instead. |
 | Windows says a DLL file is missing | Extract the whole ZIP file, and keep every file next to `ShadowNote.exe`. |
 | The window closed but the app is still running | It is in the tray, near the clock. To close it fully, right-click its icon and choose **Quit (stops syncing)**. |
 | *Port 8787 is busy* | Another program uses that port. Close it, then press **Apply** in **Settings › Sync server**. You can also choose another port, and use that number in the address and in the Tailscale command. |
@@ -156,7 +156,8 @@ From now on, syncing is automatic. If the PC is off, keep writing: the iPad save
 ## Update to a newer version
 
 1. Right-click the Shadow Note icon in the tray and choose **Quit (stops syncing)**.
-2. Download the newest build as in [Install on Windows](#install-on-windows).
+2. Download the newest version with the link in [Install on Windows](#install-on-windows). Every version is on the
+   [Releases page](https://github.com/Radaideh1/Shadow-Note-Pc/releases).
 3. Extract it over the old program folder and replace the files.
 4. Open `ShadowNote.exe`. Your notes and pairing code stay the same.
 
@@ -195,6 +196,8 @@ node tests\sync_test.mjs build\Release\snserve.exe
 ```
 
 **Command line:** `ShadowNote [--tray] [--data <folder>] [file.pdf | file.one]`
+
+**Publishing a version:** push a tag such as `v1.0.1`. GitHub builds and tests both programs, then puts them on the Releases page.
 
 **More documents:** [data format and sync protocol](docs/FORMAT.md) · [plan and known gaps](docs/PLAN.md)
 
