@@ -8,6 +8,7 @@
 #include "ui/panes.h"
 #include "ui/skin.h"
 #include "ui/theme.h"
+#include <QHash>
 #include <QApplication>
 #include <QDialog>
 #include <QDir>
@@ -32,10 +33,11 @@ namespace sn { void printPage(Library *lib, const PageView &view, QPrinter &prin
 /// Which widgets are painted, and how much of the page.
 struct Painted : QObject {
     const QObject *page = nullptr;
-    int others = 0, area = 0;
+    QHash<const QObject *, int> others;
+    int area = 0;
     bool eventFilter(QObject *o, QEvent *e) override {
         if (e->type() != QEvent::Paint) return false;
-        if (o != page) ++others;
+        if (o != page) ++others[o];
         else for (const QRect &r : static_cast<QPaintEvent *>(e)->region()) area += r.width() * r.height();
         return false;
     }
@@ -291,7 +293,9 @@ int main(int argc, char **argv) {
             }
             send(QEvent::MouseButtonRelease, c, Qt::LeftButton, Qt::NoButton);
         }
-        const int writing = painted.others;
+        // of the widget drawn most: a slow machine may draw the whole window once more, but nothing may follow the pen
+        int writing = 0, all = 0;
+        for (int n : std::as_const(painted.others)) writing = std::max(writing, n), all += n;
         view->verticalScrollBar()->setValue(view->verticalScrollBar()->minimum());
         QTest::qWait(20);
         painted.area = 0;
@@ -312,7 +316,8 @@ int main(int argc, char **argv) {
         QTextStream(stdout) << QString("     %1 pen: median %2 ms, p95 %3 ms   scroll: median %4 ms, p95 %5 ms").arg(look, -10)
                                    .arg(moves[moves.size() / 2], 0, 'f', 2).arg(moves[int(moves.size() * 0.95)], 0, 'f', 2)
                                    .arg(scrolls[scrolls.size() / 2], 0, 'f', 2).arg(scrolls[int(scrolls.size() * 0.95)], 0, 'f', 2) << Qt::endl;
-        check(writing <= 30, QString("%1: a pen stroke draws nothing but the page (%2)").arg(look).arg(writing)); // 450 moves; the buttons and the frame, when it ends
+        // 450 moves in 3 strokes; the buttons and the frame, when one ends
+        check(writing <= 10, QString("%1: a pen stroke draws nothing but the page (one widget %2 times, all of them %3)").arg(look).arg(writing).arg(all));
         check(share < 0.5, QString("%1: scrolling moves the page instead of drawing it again (%2 of it drawn)").arg(look).arg(share, 0, 'f', 2));
     };
     for (const char *look : {"dark", "space", "blackhole", "shuttle", "japan"}) speed(look);
