@@ -1,7 +1,7 @@
 // End-to-end test of the sync protocol against snserve. Needs Node 22+ (built-in WebSocket).
 //   node tests/sync_test.mjs <path-to-snserve>
 import { spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,11 +19,14 @@ writeFileSync(join(data, 'config.json'), JSON.stringify({ code: '111111-222222',
 writeFileSync(join(data, 'items', 'old1.json'), JSON.stringify({ rev: 1, rec: { id: 'old1', type: 'bag', parentId: null, order: 1, title: 'حقيبة قديمة', updatedAt: 1766000000000, dev: 'web', future: { keep: true } } }));
 writeFileSync(join(data, 'items', 'broken.json'), '{not json');
 
-const server = spawn(exe, [data, String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
-await new Promise((res, rej) => {
+let server;
+const start = () => new Promise((res, rej) => {
+  server = spawn(exe, [data, String(port)], { stdio: ['ignore', 'pipe', 'inherit'] });
   server.stdout.on('data', d => { if (String(d).startsWith('ready')) res(); });
   server.on('exit', c => rej(new Error('server exited ' + c)));
 });
+const kill = () => new Promise(r => { server.on('exit', r); server.kill('SIGKILL'); });
+await start();
 
 function client(code, dev, since = 0) {
   const ws = new WebSocket(`ws://127.0.0.1:${port}`);
@@ -83,15 +86,51 @@ try {
   const pc = await a.next('changes', m => m.items.some(i => i.title === 'From the PC'));
   check(pc.items[0].dev === 'win-test', 'changes made on the PC are announced');
 
+  b.send({ t: 'push', items: [{ ...rec, id: 'it2' }] }); // something newer than ack.rev, whenever the PC made its change
+  await b.next('ack');
   const c = client('111111-222222', 'late', ack.rev);
   const later = await c.next('batch');
   check(!later.items.some(i => i.id === 'old1'), '"since" only sends what is newer');
   [a, b, c].forEach(x => x.ws.close());
+
+  // the same page changed on two devices: the copy that loses stays on the PC
+  const d = client('111111-222222', 'ipad-d');
+  await d.next('welcome');
+  d.send({ t: 'push', docs: [{ ...doc, updatedAt: 1766000000050, dev: 'ipad-d', strokes: [{ id: 'mine', t: 'pen', c: 'auto', w: 3, p: [1, 1, 1] }] }] });
+  const ack4 = await d.next('ack');
+  check(ack4.done.docs.includes('pg1') && ack4.newer.docs[0]?.strokes[0].id === 's', 'a page that loses is answered with the newer one');
+  const kept = readdirSync(join(data, 'versions', 'pg1'));
+  check(kept.length === 1 && JSON.parse(readFileSync(join(data, 'versions', 'pg1', kept[0]), 'utf8')).strokes[0].id === 'mine', 'and is kept as a version');
+  d.ws.close();
+
+  // the power goes while pages pour in: what was acknowledged is there, whole, and nothing is damaged
+  const acked = new Set();
+  for (let round = 0; round < 3; round++) {
+    const e = client('111111-222222', 'ipad-e', 1e15);
+    await e.next('welcome');
+    const strokes = Array.from({ length: 400 }, (_, i) => ({ id: 's' + i, t: 'pen', c: 'auto', w: 3, p: Array.from({ length: 90 }, (_, k) => k + round) }));
+    for (let i = 0; i < 40; i++)
+      e.send({ t: 'push', items: [{ ...rec, id: `k${i}`, updatedAt: 1767000000000 + round }], docs: [{ id: `k${i}`, updatedAt: 1767000000000 + round, dev: 'ipad-e', strokes }] });
+    for (let i = 0; i < 5 + round * 8; i++) (await e.next('ack')).done.docs.forEach(id => acked.add(`${id}:${round}`));
+    await kill();
+    await start();
+  }
+  let whole = 0;
+  for (const what of acked) {
+    const [id, round] = what.split(':');
+    const f = JSON.parse(readFileSync(join(data, 'docs', id + '.json'), 'utf8'));
+    if (f.rec.strokes.length === 400 && f.rec.updatedAt >= 1767000000000 + Number(round)) whole++;
+  }
+  check(acked.size >= 30 && whole === acked.size, `killed while receiving: all ${acked.size} acknowledged pages are whole`);
+  check(!readdirSync(data).includes('damaged') || readdirSync(join(data, 'damaged')).every(n => n.startsWith('items-broken')), 'and no file is damaged');
+  const f = client('111111-222222', 'ipad-f');
+  await f.next('welcome');
+  check(true, 'and the code still works');
+  f.ws.close();
 } catch (e) {
   check(false, e.message);
 } finally {
-  server.kill();
-  await new Promise(r => server.on('exit', r));
+  await kill();
   rmSync(data, { recursive: true, force: true });
 }
 console.log(failed ? `${failed} failed` : 'all passed');

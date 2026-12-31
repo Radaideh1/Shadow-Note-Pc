@@ -18,6 +18,8 @@ endif()
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core Gui Widgets Network WebSockets Svg Pdf PrintSupport)
 
 add_library(sncore STATIC
+  src/core/backupfile.cpp
+  src/core/fold.cpp
   src/core/library.cpp
   src/sync/syncserver.cpp)
 target_include_directories(sncore PUBLIC src)
@@ -70,6 +72,8 @@ if(SN_APP)
     target_link_libraries(picture_test PRIVATE snapp Qt6::Test)
     qt_add_executable(look_test tests/look_test.cpp resources/app.qrc)
     target_link_libraries(look_test PRIVATE snapp Qt6::Test)
+    qt_add_executable(safety_test tests/safety_test.cpp resources/app.qrc)
+    target_link_libraries(safety_test PRIVATE snapp Qt6::Test)
     # speed and memory on a copy of real data: perf <folder>   (cmake -DSN_PERF=ON)
     option(SN_PERF "Build the speed, memory and stress tools" OFF)
     if(SN_PERF)
@@ -98,3 +102,9 @@ endif()
 # the server without any window, for the sync tests
 add_executable(snserve tests/serve.cpp)
 target_link_libraries(snserve PRIVATE sncore)
+# the notes on disk: damaged files, failed writes, two devices changing one page, backups
+find_package(Qt6 COMPONENTS Test QUIET)
+if(Qt6Test_FOUND)
+  add_executable(library_test tests/library_test.cpp)
+  target_link_libraries(library_test PRIVATE sncore Qt6::Test)
+endif()

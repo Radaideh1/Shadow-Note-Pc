@@ -8,10 +8,12 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QObject>
+#include <QSet>
 #include <QStringList>
 #include <QThreadPool>
 #include <QTimer>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace sn {
@@ -33,7 +35,8 @@ public:
     explicit Library(QObject *parent = nullptr);
     ~Library() override;
 
-    /// Opens (or creates) a data folder. Unreadable files are skipped and listed in problems().
+    /// Opens (or creates) a data folder. Damaged files are moved to <dir>/damaged and taken from the newest
+    /// daily backup that has them; problems() tells what happened.
     bool open(const QString &dir, QString *error = nullptr);
     QString dir() const { return m_dir; }
     QString device() const { return m_device; }
@@ -52,8 +55,12 @@ public:
     QJsonObject doc(const QString &id, bool keep = true) const;
     /// A page as JSON text: copied from its file as it is, without building it in memory.
     QByteArray docJson(const QString &id) const;
+    /// The same, to be called on another thread later on.
+    std::function<QByteArray()> docReader(const QString &id) const;
     qint64 docSize(const QString &id) const; // on disk, to size messages by
     void trimCache();                        // forget the pages kept at hand
+    /// The page is there but could not be read. Nothing is saved over it.
+    bool unreadable(const QString &id) const { return m_unread.contains(id); }
     double updatedAt(Kind k, const QString &id) const { return index(k).value(id).updatedAt; }
     QStringList idsChangedSince(Kind k, qint64 since) const;
     QStringList ids(Kind k) const { return index(k).keys(); }
@@ -63,9 +70,24 @@ public:
     /// `json`: the record already written out as text, if the caller has it.
     bool saveRemote(Kind k, const QJsonObject &rec, const QByteArray &json = {});
 
+    // --- older copies of a page ---
+    struct Version {
+        QString page, dev, file;
+        double updatedAt = 0;
+    };
+    /// Copies another device's change replaced, or that arrived too late to win. The newest first.
+    QList<Version> versions(const QString &id) const;
+    QJsonObject version(const Version &v) const;
+    /// Makes an older copy the page again; what it replaces is kept as a version itself.
+    bool restoreVersion(const Version &v) { return restoreVersion(v.page, version(v)); }
+    bool restoreVersion(const QString &page, const QJsonObject &old);
+
     // --- tree ---
     QList<QJsonObject> children(const QString &parentId, const QStringList &types = {}) const;
     QList<QJsonObject> deletedItems() const;
+    /// Things that are in no bag and in no bin: what they were in is missing, or they are inside each other.
+    /// Only the outermost ones; restore() puts them back.
+    QList<QJsonObject> strays() const;
     bool isInside(const QString &id, const QString &ancestor) const;
     /// False when the item or anything above it is in the Recycle bin (or missing).
     bool isAlive(const QString &id) const;
@@ -96,9 +118,10 @@ public:
 
     // --- backups (the web app's backup format) ---
     bool exportBackup(const QString &path, QString *error = nullptr) const;
-    bool importBackup(const QString &path, int *restored, QString *error = nullptr);
-    /// One dated backup a day in <dir>/backups, the last `keep` are kept. Written on another thread.
-    void autoBackup(int keep = 14);
+    /// `progress` is told how far it is, in percent.
+    bool importBackup(const QString &path, int *restored, QString *error = nullptr, const std::function<void(int)> &progress = {});
+    /// One dated backup a day in <dir>/backups; spareBackups() tells which stay. Written on another thread.
+    void autoBackup();
     void waitForBackup() { m_backup.waitForDone(); }
 
 signals:
@@ -108,9 +131,11 @@ signals:
     /// Arrived from another device (or a backup).
     void remoteChanged(sn::Kind kind, const QString &id);
     void fileArrived(const QString &id);
+    /// A copy of a page that lost against a newer one was kept.
+    void versionKept(const QString &id);
     /// The tree (names, order, colours…) changed, whoever did it.
     void treeChanged();
-    /// A page could not be written; it stays in memory and is tried again on the next save and on quit.
+    /// Something could not be written. A page stays in memory and is tried again every few seconds and on quit.
     void writeFailed(const QString &id);
 
 private:
@@ -119,15 +144,28 @@ private:
     QHash<QString, Stamp> &index(Kind k) { return k == Kind::Item ? m_itemIdx : m_docIdx; }
     /// `background`: encode and write on the writer thread (pages saved while you work).
     bool store(Kind k, const QJsonObject &rec, bool background = false, const QByteArray &json = {});
+    struct Damage { QSet<QString> items, docs, files; };
+    void readConfig();
+    bool setAside(const QString &path);
+    void repair(Damage damage);
+    QJsonObject stamped(Kind k, QJsonObject rec) const;
+    bool takeFile(const QJsonObject &f, bool local);
     BackupJob backupJob(const QString &path) const;
+    /// `lost` gives way to `kept`: held on to if it has something the other has not.
+    bool keepVersion(const QJsonObject &lost, const QJsonObject &kept);
+    void dropVersions(const QString &id);
+    QString versionDir(const QString &id) const;
+    static void pruneVersions(const QString &dir);
     void remember(const QString &id, const QJsonObject &rec, qsizetype bytes) const;
     void forget(const QString &id) const;
     QString recPath(Kind k, const QString &id) const;
     void scheduleConfig() { if (!m_cfgTimer.isActive()) m_cfgTimer.start(); }
 
-    QString m_dir, m_device, m_code;
+    QString m_dir, m_device, m_code, m_spareCode;
     qint64 m_rev = 0;
     QHash<QString, QJsonObject> m_items;
+    QHash<QString, QSet<QString>> m_inside; // what is in each item, so a list is made without going through all
+    void putItem(const QString &id, const QJsonObject &rec);
     QHash<QString, Stamp> m_itemIdx, m_docIdx;
     QHash<QString, QJsonObject> m_files; // includes rev
     struct Cached { QJsonObject rec; qsizetype bytes = 0; };
@@ -135,13 +173,16 @@ private:
     mutable QStringList m_cacheOrder;          // least recently used first
     mutable qsizetype m_cacheBytes = 0;
     QStringList m_problems;
-    QTimer m_cfgTimer;
+    mutable QSet<QString> m_unread;            // pages whose file is there but can not be read
+    QTimer m_cfgTimer, m_retryTimer;
 
     struct Pending {
         QJsonObject rec;
         qint64 rev;
         std::shared_ptr<std::atomic<int>> state; // 0 waiting, 1 written, 2 failed
+        bool told = false;                       // that it failed
     };
+    void writeLater(const QString &id, Pending &p);
     QHash<QString, Pending> m_pending; // pages not yet known to be on disk
     QThreadPool m_writer;              // one thread, so writes keep their order
     QThreadPool m_backup;

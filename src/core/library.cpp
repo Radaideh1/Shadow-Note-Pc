@@ -1,8 +1,10 @@
 #include "library.h"
+#include "backupfile.h"
 #include "parallel.h"
 #include <QDate>
 #include <QDateTime>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QJsonDocument>
 #include <QRandomGenerator>
@@ -53,15 +55,32 @@ QJsonObject defaultPaper() {
             {"margin", true}, {"bg", QJsonValue::Null}};
 }
 
-static QJsonObject readObject(const QString &path, bool *ok = nullptr) {
+enum class Read { Ok, Missing, Locked, Damaged };
+
+static QByteArray readBytes(const QString &path, Read *how) {
     QFile f(path);
-    if (ok) *ok = false;
-    if (!f.open(QIODevice::ReadOnly)) return {};
+    // held for a moment by another program (a virus scanner, a cloud drive): try again
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (attempt) QThread::msleep(30);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = f.readAll();
+            *how = f.error() == QFileDevice::NoError ? Read::Ok : Read::Locked;
+            return bytes;
+        }
+        if (!f.exists()) { *how = Read::Missing; return {}; }
+    }
+    *how = Read::Locked;
+    return {};
+}
+
+static QJsonObject readObject(const QString &path, Read *how) {
+    const QByteArray bytes = readBytes(path, how);
+    if (*how != Read::Ok) return {};
     QJsonParseError err;
-    const QJsonDocument d = QJsonDocument::fromJson(f.readAll(), &err);
-    if (err.error != QJsonParseError::NoError || !d.isObject()) return {};
-    if (ok) *ok = true;
-    return d.object();
+    const QJsonDocument d = QJsonDocument::fromJson(bytes, &err);
+    if (err.error == QJsonParseError::NoError && d.isObject()) return d.object();
+    *how = Read::Damaged;
+    return {};
 }
 
 Library::Library(QObject *parent) : QObject(parent) {
@@ -71,6 +90,12 @@ Library::Library(QObject *parent) : QObject(parent) {
     m_cfgTimer.setSingleShot(true);
     m_cfgTimer.setInterval(300);
     connect(&m_cfgTimer, &QTimer::timeout, this, &Library::flushConfig);
+    m_retryTimer.setSingleShot(true);
+    m_retryTimer.setInterval(5000);
+    connect(&m_retryTimer, &QTimer::timeout, this, [this] {
+        for (auto it = m_pending.begin(); it != m_pending.end(); ++it)
+            if (it->state->load() == 2) writeLater(it.key(), *it);
+    });
 }
 
 Library::~Library() {
@@ -132,57 +157,138 @@ bool Library::open(const QString &dir, QString *error) {
         }
     }
     m_dir = d.absolutePath();
-    m_items.clear(); m_itemIdx.clear(); m_docIdx.clear(); m_files.clear();
-    trimCache(); m_problems.clear();
-
-    const QJsonObject cfg = readObject(m_dir + "/config.json");
-    m_code = cfg.value("code").toString();
-    m_rev = qint64(cfg.value("rev").toDouble());
-    if (m_code.isEmpty()) m_code = makeCode();
+    m_items.clear(); m_inside.clear(); m_itemIdx.clear(); m_docIdx.clear(); m_files.clear();
+    trimCache(); m_problems.clear(); m_unread.clear();
+    readConfig();
 
     // reading is shared between the cores: it is what starting up waits for
-    struct Read { QString id; Stamp stamp; QJsonObject rec; bool ok = false; };
+    struct Record { QString id; Stamp stamp; QJsonObject rec; Read how = Read::Ok; };
+    Damage damage;
     for (Kind k : {Kind::Item, Kind::Doc}) {
         const QString sub = m_dir + (k == Kind::Item ? "/items" : "/docs");
         const auto names = QDir(sub).entryList({"*.json"}, QDir::Files);
-        QList<Read> read(names.size());
-        Read *slot = read.data();
+        QList<Record> read(names.size());
+        Record *slot = read.data();
         parallelFor(names.size(), [&](qsizetype i) {
-            bool ok = false;
-            const QJsonObject wrap = readObject(sub + '/' + names.at(i), &ok);
+            Record &r = slot[i];
+            const QJsonObject wrap = readObject(sub + '/' + names.at(i), &r.how);
             const QJsonObject rec = wrap.value("rec").toObject();
-            Read &r = slot[i];
             r.id = rec.value("id").toString();
-            r.ok = ok && isSafeId(r.id);
+            if (r.how == Read::Ok && !isSafeId(r.id)) r.how = Read::Damaged;
             r.stamp = {qint64(wrap.value("rev").toDouble()), rec.value("updatedAt").toDouble(), rec.value("dev").toString()};
             if (k == Kind::Item) r.rec = rec; // pages are not kept, only when and by whom they changed
         });
         for (qsizetype i = 0; i < read.size(); ++i) {
-            const Read &r = read.at(i);
-            if (!r.ok) { m_problems << sub + '/' + names.at(i); continue; }
+            const Record &r = read.at(i);
+            const QString path = sub + '/' + names.at(i), named = names.at(i).chopped(5);
+            if (r.how != Read::Ok) {
+                if (r.how == Read::Damaged && setAside(path) && isSafeId(named)) (k == Kind::Item ? damage.items : damage.docs).insert(named);
+                else m_problems << path;
+                // held by another program just now: the page is there, and is read when it is asked for
+                if (r.how == Read::Locked && k == Kind::Doc && isSafeId(named)) index(k).insert(named, {});
+                continue;
+            }
+            // a copy left by a cloud drive ("name (1).json") must not take the place of the real one
+            if (named != r.id && (QFile::exists(recPath(k, r.id)) || !QFile::rename(path, recPath(k, r.id)))) {
+                m_problems << path;
+                continue;
+            }
             index(k).insert(r.id, r.stamp);
-            if (k == Kind::Item) m_items.insert(r.id, r.rec);
+            if (k == Kind::Item) putItem(r.id, r.rec);
             m_rev = std::max(m_rev, r.stamp.rev);
         }
     }
     const auto metas = QDir(m_dir + "/files").entryList({"*.json"}, QDir::Files);
     for (const QString &name : metas) {
-        bool ok = false;
-        const QJsonObject m = readObject(m_dir + "/files/" + name, &ok);
+        Read how;
+        const QString path = m_dir + "/files/" + name;
+        const QJsonObject m = readObject(path, &how);
         const QString id = m.value("id").toString();
-        if (!ok || !isSafeId(id) || !QFile::exists(filePath(id))) { m_problems << m_dir + "/files/" + name; continue; }
+        if (how != Read::Ok || !isSafeId(id) || !QFile::exists(filePath(id))) {
+            if (how == Read::Damaged && setAside(path) && isSafeId(name.chopped(5))) damage.files.insert(name.chopped(5));
+            else m_problems << path;
+            continue;
+        }
         m_files.insert(id, m);
         m_rev = std::max(m_rev, qint64(m.value("rev").toDouble()));
     }
+    if (!damage.items.isEmpty() || !damage.docs.isEmpty() || !damage.files.isEmpty()) repair(damage);
     flushConfig();
     return true;
+}
+
+// The pairing code is kept twice: without it every device would have to be connected again.
+void Library::readConfig() {
+    const QString path = m_dir + "/config.json";
+    Read how, spareHow;
+    const QJsonObject cfg = readObject(path, &how), spare = readObject(m_dir + "/config.bak.json", &spareHow);
+    m_code = cfg.value("code").toString();
+    m_spareCode = spare.value("code").toString();
+    if (m_code.isEmpty()) m_code = m_spareCode;
+    // (rev only ever grows: the records themselves tell where it had got to)
+    m_rev = qint64(std::max(cfg.value("rev").toDouble(), spare.value("rev").toDouble()));
+    if (!m_code.isEmpty()) return;
+    m_code = makeCode();
+    if (how == Read::Damaged && setAside(path)) m_problems << "config.json was damaged: the devices need the new pairing code";
 }
 
 void Library::flushConfig() {
     m_cfgTimer.stop();
     if (m_dir.isEmpty()) return;
-    writeAtomic(m_dir + "/config.json",
-                QJsonDocument(QJsonObject{{"code", m_code}, {"rev", m_rev}}).toJson(QJsonDocument::Indented));
+    const QByteArray text = QJsonDocument(QJsonObject{{"code", m_code}, {"rev", m_rev}}).toJson(QJsonDocument::Indented);
+    writeAtomic(m_dir + "/config.json", text);
+    if (m_spareCode != m_code && writeAtomic(m_dir + "/config.bak.json", text)) m_spareCode = m_code;
+}
+
+// A damaged file is moved into "damaged", never written over: something may still be saved from it by hand.
+bool Library::setAside(const QString &path) {
+    const QFileInfo f(path);
+    QDir d(m_dir);
+    d.mkpath("damaged");
+    return QFile::rename(path, d.filePath("damaged/" + f.dir().dirName() + '-' + f.completeBaseName() + '-'
+                                          + QDateTime::currentDateTime().toString("yyyyMMdd-HHmmsszzz") + ".json"));
+}
+
+// What was damaged is taken from the newest daily backup that has it. It keeps its old time, so a newer copy
+// on another device still wins.
+void Library::repair(Damage damage) {
+    const QDir dir(m_dir + "/backups");
+    const QStringList names = dir.entryList({"shadow-note-backup-*.json"}, QDir::Files, QDir::Name | QDir::Reversed);
+    const auto total = damage.items.size() + damage.docs.size() + damage.files.size();
+    for (const QString &name : names) {
+        if (damage.items.isEmpty() && damage.docs.isEmpty() && damage.files.isEmpty()) break;
+        BackupFile b;
+        if (!b.open(dir.filePath(name))) continue;
+        for (qsizetype i = 0; i < b.items() && !damage.items.isEmpty(); ++i) {
+            const QJsonObject o = b.item(i);
+            const QString id = o.value("id").toString();
+            if (damage.items.contains(id) && store(Kind::Item, o)) damage.items.remove(id);
+        }
+        for (qsizetype i = 0; i < b.docs() && !damage.docs.isEmpty(); ++i) {
+            if (std::none_of(damage.docs.cbegin(), damage.docs.cend(), [&](const QString &id) { return b.docMentions(i, id.toLatin1()); })) continue;
+            const QJsonObject o = b.doc(i);
+            const QString id = o.value("id").toString();
+            if (damage.docs.contains(id) && store(Kind::Doc, o)) damage.docs.remove(id);
+        }
+        for (qsizetype i = 0; i < b.files() && !damage.files.isEmpty(); ++i) {
+            const QJsonObject o = b.file(i);
+            const QString id = o.value("id").toString();
+            if (damage.files.contains(id) && takeFile(o, true)) damage.files.remove(id);
+        }
+    }
+    // the bytes of a PDF whose description was damaged are still good without its name
+    for (const QString &id : damage.files.values()) {
+        const QFileInfo bin(filePath(id));
+        if (!bin.exists()) continue;
+        const QJsonObject meta{{"id", id}, {"name", "file.pdf"}, {"type", "application/pdf"}, {"size", double(bin.size())}, {"rev", double(m_rev + 1)}};
+        if (!writeAtomic(m_dir + "/files/" + id + ".json", compact(meta))) continue;
+        ++m_rev;
+        m_files.insert(id, meta);
+        damage.files.remove(id);
+    }
+    const auto left = damage.items.size() + damage.docs.size() + damage.files.size();
+    if (left < total) m_problems << QString("%1 damaged files were brought back from the backups").arg(total - left);
+    if (left) m_problems << QString("%1 damaged files are in no backup: they were moved to %2/damaged").arg(left).arg(m_dir);
 }
 
 void Library::newCode() {
@@ -203,11 +309,14 @@ QJsonObject Library::doc(const QString &id, bool keep) const {
         return rec;
     }
     if (!m_docIdx.contains(id)) return {};
-    QFile f(recPath(Kind::Doc, id));
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    const QByteArray bytes = f.readAll();
+    Read how;
+    const QByteArray bytes = readBytes(recPath(Kind::Doc, id), &how);
     const QJsonObject rec = QJsonDocument::fromJson(bytes).object().value("rec").toObject();
-    if (rec.isEmpty()) return {};
+    if (rec.isEmpty()) {
+        if (how != Read::Missing) m_unread.insert(id); // there is something in it: saveLocal() leaves it alone
+        return {};
+    }
+    m_unread.remove(id);
     if (keep) remember(id, rec, bytes.size());
     return rec;
 }
@@ -218,6 +327,14 @@ QByteArray Library::docJson(const QString &id) const {
     if (!m_docIdx.contains(id)) return {};
     QFile f(recPath(Kind::Doc, id));
     return f.open(QIODevice::ReadOnly) ? recordIn(f.readAll()) : QByteArray();
+}
+
+std::function<QByteArray()> Library::docReader(const QString &id) const {
+    if (const auto p = m_pending.constFind(id); p != m_pending.constEnd()) return [rec = p->rec] { return compact(rec); };
+    return [path = recPath(Kind::Doc, id)] {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? recordIn(f.readAll()) : QByteArray();
+    };
 }
 
 qint64 Library::docSize(const QString &id) const { return QFileInfo(recPath(Kind::Doc, id)).size(); }
@@ -245,23 +362,27 @@ void Library::trimCache() {
     m_cacheBytes = 0;
 }
 
+// Encoded and written on the writer thread.
+void Library::writeLater(const QString &id, Pending &p) {
+    p.state = std::make_shared<std::atomic<int>>(0);
+    m_writer.start([this, path = recPath(Kind::Doc, id), id, rev = p.rev, rec = p.rec, state = p.state] {
+        const bool ok = writeAtomic(path, wrapped(rev, compact(rec)));
+        state->store(ok ? 1 : 2);
+        QMetaObject::invokeMethod(this, [this, id, state, ok] {
+            const auto p = m_pending.find(id);
+            if (p == m_pending.end() || p->state != state) return; // saved again since
+            if (ok) { m_pending.erase(p); return; }
+            m_retryTimer.start();
+            if (!std::exchange(p->told, true)) emit writeFailed(id);
+        }, Qt::QueuedConnection);
+    });
+}
+
 bool Library::store(Kind k, const QJsonObject &rec, bool background, const QByteArray &json) {
     const QString id = rec.value("id").toString();
     const qint64 rev = m_rev + 1;
     if (k == Kind::Doc && background) {
-        auto state = std::make_shared<std::atomic<int>>(0);
-        m_pending.insert(id, {rec, rev, state});
-        const QString path = recPath(k, id);
-        m_writer.start([this, path, id, rev, rec, state] {
-            const bool ok = writeAtomic(path, wrapped(rev, compact(rec)));
-            state->store(ok ? 1 : 2);
-            QMetaObject::invokeMethod(this, [this, id, state, ok] {
-                const auto p = m_pending.constFind(id);
-                if (p == m_pending.constEnd() || p->state != state) return; // saved again since
-                if (ok) m_pending.remove(id);
-                else emit writeFailed(id);
-            }, Qt::QueuedConnection);
-        });
+        writeLater(id, *m_pending.insert(id, {rec, rev, {}}));
     } else {
         // an older copy still on its way must not land on top of this one
         if (k == Kind::Doc && m_pending.contains(id)) m_writer.waitForDone();
@@ -271,22 +392,33 @@ bool Library::store(Kind k, const QJsonObject &rec, bool background, const QByte
     }
     m_rev = rev;
     index(k).insert(id, {rev, rec.value("updatedAt").toDouble(), rec.value("dev").toString()});
-    if (k == Kind::Item) m_items.insert(id, rec);
-    else forget(id); // read again if asked for; until written it is in m_pending
+    if (k == Kind::Item) putItem(id, rec);
+    else {
+        forget(id); // read again if asked for; until written it is in m_pending
+        m_unread.remove(id);
+    }
     scheduleConfig();
     return true;
+}
+
+QJsonObject Library::stamped(Kind k, QJsonObject rec) const {
+    // never older than what we replace, even if another device's clock runs ahead
+    const auto cur = index(k).constFind(rec.value("id").toString());
+    double t = nowMs();
+    if (cur != index(k).constEnd()) t = std::max(t, cur->updatedAt + 1);
+    rec.insert("updatedAt", t);
+    rec.insert("dev", m_device);
+    return rec;
 }
 
 bool Library::saveLocal(Kind k, QJsonObject rec) {
     const QString id = rec.value("id").toString();
     if (!isSafeId(id)) return false;
-    // never older than what we replace, even if another device's clock runs ahead
-    const auto cur = index(k).constFind(id);
-    double t = nowMs();
-    if (cur != index(k).constEnd()) t = std::max(t, cur->updatedAt + 1);
-    rec.insert("updatedAt", t);
-    rec.insert("dev", m_device);
-    if (!store(k, rec, true)) return false;
+    if (k == Kind::Doc && m_unread.contains(id)) return false; // whoever changed it never saw what is in it
+    if (!store(k, stamped(k, rec), true)) {
+        emit writeFailed(id);
+        return false;
+    }
     emit localChanged(k, id);
     if (k == Kind::Item) emit treeChanged();
     return true;
@@ -296,11 +428,95 @@ bool Library::saveRemote(Kind k, const QJsonObject &rec, const QByteArray &json)
     const QString id = rec.value("id").toString();
     if (!isSafeId(id)) return false;
     const auto cur = index(k).constFind(id);
-    if (cur != index(k).constEnd() && !isNewer(rec, cur->updatedAt, cur->dev)) return false;
-    if (!store(k, rec, false, json)) return false;
+    const bool have = cur != index(k).constEnd();
+    const bool newer = !have || isNewer(rec, cur->updatedAt, cur->dev);
+    // the same page changed on two devices: the copy that loses is put with the page's versions
+    if (k == Kind::Doc && have && rec.value("dev").toString() != cur->dev) {
+        const QJsonObject ours = doc(id, false);
+        if (newer) keepVersion(ours, rec);
+        else if (keepVersion(rec, ours)) emit versionKept(id);
+    }
+    if (!newer || !store(k, rec, false, json)) return false;
+    if (k == Kind::Item && rec.value("purged").toInt()) dropVersions(id);
     emit remoteChanged(k, id);
     if (k == Kind::Item) emit treeChanged();
     return true;
+}
+
+// ---------------------------------------------------------------- versions
+
+// Whether something on the page `lost` is not on the page `kept` any more. Another device usually only adds
+// to a page, and then there is nothing to hold on to.
+static bool loses(const QJsonObject &lost, const QJsonObject &kept) {
+    for (const char *part : {"strokes", "blocks", "images", "pdfs"}) {
+        auto key = [&](const QJsonObject &o) {
+            const QString id = o.value("id").toString();
+            // each version of the program writes the tags its own way; the words are what counts
+            static const QRegularExpression tags("<[^>]*>|&nbsp;|\\s");
+            if (*part == 'b') return id + ' ' + o.value("html").toString().remove(tags);
+            return id.isEmpty() ? QString::fromUtf8(compact(o)) : id;
+        };
+        QSet<QString> there;
+        for (const QJsonValue &v : kept.value(QLatin1String(part)).toArray()) there.insert(key(v.toObject()));
+        for (const QJsonValue &v : lost.value(QLatin1String(part)).toArray())
+            if (!there.contains(key(v.toObject()))) return true;
+    }
+    return false;
+}
+
+QString Library::versionDir(const QString &id) const { return m_dir + "/versions/" + id; }
+
+bool Library::keepVersion(const QJsonObject &lost, const QJsonObject &kept) {
+    const QString id = lost.value("id").toString();
+    if (!isSafeId(id) || m_items.value(id).value("purged").toInt() || !loses(lost, kept)) return false;
+    QDir d(versionDir(id));
+    d.mkpath(".");
+    static const QRegularExpression odd("[^A-Za-z0-9_-]");
+    const QString name = QString::number(qint64(lost.value("updatedAt").toDouble())) + '-'
+                         + lost.value("dev").toString().remove(odd).left(60) + ".json";
+    if (d.exists(name) || !writeAtomic(d.filePath(name), compact(lost))) return false;
+    const QStringList all = d.entryList({"*.json"}, QDir::Files, QDir::Time); // the one kept last comes first
+    for (qsizetype i = 10; i < all.size(); ++i) d.remove(all.at(i));
+    return true;
+}
+
+void Library::dropVersions(const QString &id) { QDir(versionDir(id)).removeRecursively(); }
+
+QList<Library::Version> Library::versions(const QString &id) const {
+    QList<Version> out;
+    if (!isSafeId(id)) return out;
+    const QDir d(versionDir(id));
+    for (const QString &n : d.entryList({"*.json"}, QDir::Files)) {
+        const qsizetype dash = n.indexOf('-');
+        out << Version{id, n.mid(dash + 1).chopped(5), d.filePath(n), n.left(dash).toDouble()};
+    }
+    std::sort(out.begin(), out.end(), [](const Version &a, const Version &b) { return a.updatedAt > b.updatedAt; });
+    return out;
+}
+
+QJsonObject Library::version(const Version &v) const {
+    Read how;
+    return readObject(v.file, &how);
+}
+
+bool Library::restoreVersion(const QString &page, const QJsonObject &old) {
+    if (old.value("id").toString() != page) return false;
+    keepVersion(doc(page, false), old);
+    m_unread.remove(page); // this is how a page that can not be read is given up for an older copy
+    if (!saveLocal(Kind::Doc, old)) return false;
+    emit remoteChanged(Kind::Doc, page);
+    return true;
+}
+
+// Old ones go after two months, and the oldest first when they take too much room.
+void Library::pruneVersions(const QString &dir) {
+    QList<QFileInfo> all;
+    for (QDirIterator it(dir + "/versions", {"*.json"}, QDir::Files, QDirIterator::Subdirectories); it.hasNext();) all << it.nextFileInfo();
+    std::sort(all.begin(), all.end(), [](const QFileInfo &a, const QFileInfo &b) { return a.lastModified() > b.lastModified(); });
+    const QDateTime limit = QDateTime::currentDateTime().addDays(-60);
+    qint64 room = 1024ll * 1024 * 1024;
+    for (const QFileInfo &f : std::as_const(all))
+        if ((room -= f.size()) < 0 || f.lastModified() < limit) QFile::remove(f.filePath());
 }
 
 QStringList Library::idsChangedSince(Kind k, qint64 since) const {
@@ -318,11 +534,19 @@ static bool byOrder(const QJsonObject &a, const QJsonObject &b) {
     return x != y ? x < y : a.value("id").toString() < b.value("id").toString();
 }
 
+void Library::putItem(const QString &id, const QJsonObject &rec) {
+    QJsonObject &mine = m_items[id];
+    if (const auto in = m_inside.find(mine.value("parentId").toString()); in != m_inside.end()) in->remove(id);
+    mine = rec;
+    m_inside[rec.value("parentId").toString()].insert(id);
+}
+
 QList<QJsonObject> Library::children(const QString &parentId, const QStringList &types) const {
     QList<QJsonObject> out;
-    for (const QJsonObject &o : m_items) {
+    const QSet<QString> inside = m_inside.value(parentId);
+    for (const QString &id : inside) {
+        const QJsonObject o = m_items.value(id);
         if (o.value("deleted").toBool() || o.value("purged").toInt()) continue;
-        if (o.value("parentId").toString() != parentId) continue;
         const QString t = o.value("type").toString();
         if (parentId.isEmpty() && t != "bag") continue;
         if (!types.isEmpty() && !types.contains(t)) continue;
@@ -358,7 +582,31 @@ bool Library::isAlive(const QString &id) const {
         if (it == m_items.constEnd() || it->value("deleted").toBool()) return false;
         cur = it->value("parentId").toString();
     }
-    return !id.isEmpty();
+    return !id.isEmpty() && cur.isEmpty(); // not at the top after all that: things inside each other
+}
+
+QList<QJsonObject> Library::strays() const {
+    QList<QJsonObject> out;
+    for (auto it = m_items.constBegin(); it != m_items.constEnd(); ++it) {
+        const QJsonObject &o = *it;
+        if (o.value("deleted").toBool() || o.value("purged").toInt()) continue;
+        const QString parent = o.value("parentId").toString(), type = o.value("type").toString();
+        const QString above = m_items.value(parent).value("type").toString();
+        // (a kind this version does not know is not lost: a newer one made it)
+        if (type != "bag" && type != "group" && type != "book" && type != "section" && type != "page") continue;
+        bool lost = parent.isEmpty() ? type != "bag" : !m_items.contains(parent) || (!above.isEmpty() && !canParent(above, type));
+        // inside itself, by way of others
+        QString cur = parent;
+        for (int i = 0; i < 64 && !lost && !cur.isEmpty(); ++i) {
+            lost = cur == it.key();
+            const QJsonObject up = m_items.value(cur);
+            if (up.value("deleted").toBool()) break;
+            cur = up.value("parentId").toString();
+        }
+        if (lost) out << o;
+    }
+    std::sort(out.begin(), out.end(), byOrder);
+    return out;
 }
 
 QJsonObject Library::ancestor(const QString &id, const QString &type) const {
@@ -416,24 +664,46 @@ void Library::restore(const QString &id) {
     // restoring something inside a deleted parent brings the parents back too
     QString cur = id;
     for (int i = 0; i < 64 && !cur.isEmpty(); ++i) {
+        if (m_items.value(cur).value("purged").toInt()) setField(cur, "purged", 0);
         setField(cur, "deleted", false);
         cur = m_items.value(cur).value("parentId").toString();
     }
+    // what it was in is gone, or is inside it: it goes to a place of its own
+    for (const QJsonObject &o : strays())
+        if (isInside(id, o.value("id").toString())) {
+            const QString type = o.value("type").toString();
+            auto place = [this](const QString &kind, const QString &in) {
+                for (const QJsonObject &c : children(in, {kind}))
+                    if (c.value("title").toString() == "Recovered") return c.value("id").toString();
+                return addItem(kind, in, "Recovered");
+            };
+            QString into = place("bag", {});
+            if (type == "section" || type == "page") into = place("book", into);
+            if (type == "page") into = place("section", into);
+            QJsonObject back = o;
+            const auto there = children(into);
+            back.insert("parentId", into);
+            back.insert("order", there.isEmpty() ? 1 : there.last().value("order").toDouble() + 1);
+            saveLocal(Kind::Item, back);
+            break;
+        }
 }
 
 void Library::purge(const QString &id) {
     // The sync protocol has no hard delete: the item is hidden from the bin and its page emptied.
     QStringList all{id};
-    for (int i = 0; i < all.size(); ++i)
-        for (auto it = m_items.constBegin(); it != m_items.constEnd(); ++it)
-            if (it->value("parentId").toString() == all[i] && !all.contains(it.key())) all << it.key();
+    QSet<QString> seen{id};
+    for (qsizetype i = 0; i < all.size(); ++i)
+        for (const QString &x : m_inside.value(all.at(i)))
+            if (!seen.contains(x)) { seen.insert(x); all << x; }
     for (const QString &x : all) {
         QJsonObject o = m_items.value(x);
         o.insert("deleted", true);
         o.insert("purged", 1);
         saveLocal(Kind::Item, o);
+        dropVersions(x);
         if (m_docIdx.contains(x)) {
-            QJsonObject d = doc(x);
+            QJsonObject d = doc(x, false);
             for (const char *k : {"strokes", "blocks", "images", "pdfs"}) d.insert(QLatin1String(k), QJsonArray());
             saveLocal(Kind::Doc, d);
         }
@@ -451,8 +721,14 @@ void Library::move(const QString &id, const QString &parentId, int at) {
     const double before = i > 0 ? sibs[i - 1].value("order").toDouble()
                                 : (sibs.isEmpty() ? 0 : sibs.first().value("order").toDouble() - 2);
     const double after = i < sibs.size() ? sibs[i].value("order").toDouble() : before + 2;
+    double order = (before + after) / 2;
+    if (order <= before || order >= after) {
+        // no room between them (two devices gave them one number): they are counted anew
+        for (int k = 0; k < sibs.size(); ++k) setField(sibs[k].value("id").toString(), "order", k < i ? k + 1 : k + 2);
+        order = i + 1;
+    }
     o.insert("parentId", parentId.isEmpty() ? QJsonValue() : QJsonValue(parentId));
-    o.insert("order", (before + after) / 2);
+    o.insert("order", order);
     saveLocal(Kind::Item, o);
 }
 
@@ -463,13 +739,7 @@ void Library::shift(const QString &id, int step) {
     for (int k = 0; k < sibs.size(); ++k)
         if (sibs[k].value("id").toString() == id) i = k;
     const int j = i + step;
-    if (i < 0 || j < 0 || j >= sibs.size()) return;
-    QJsonObject a = sibs[i], b = sibs[j];
-    const double oa = a.value("order").toDouble(), ob = b.value("order").toDouble();
-    a.insert("order", ob);
-    b.insert("order", oa == ob ? ob + step * 0.5 : oa);
-    saveLocal(Kind::Item, a);
-    saveLocal(Kind::Item, b);
+    if (i >= 0 && j >= 0 && j < sibs.size()) move(id, o.value("parentId").toString(), j);
 }
 
 int Library::liveCount(const QString &type) const {
@@ -511,6 +781,13 @@ bool Library::addFile(const QString &id, const QString &name, const QString &typ
     return true;
 }
 
+// A file as a backup holds it. Without its bytes there is nothing to store.
+bool Library::takeFile(const QJsonObject &f, bool local) {
+    const QByteArray data = QByteArray::fromBase64(f.value("data").toString().toLatin1());
+    return !data.isEmpty() && addFile(f.value("id").toString(), f.value("name").toString("file"),
+                                      f.value("type").toString("application/pdf"), data, local);
+}
+
 // ---------------------------------------------------------------- backups
 
 // Everything a backup holds, gathered on the window's thread. Records are shared, not copied, and
@@ -523,7 +800,7 @@ struct BackupJob {
     QList<QPair<QString, QJsonObject>> files; // the file and its description
 };
 
-static bool writeBackup(const BackupJob &job, const std::atomic<bool> &stop) {
+static bool writeBackup(const BackupJob &job, const std::atomic<bool> &stop, int *leftOut = nullptr) {
     QSaveFile out(job.path);
     if (!out.open(QIODevice::WriteOnly)) return false;
     auto open = [](QByteArray object) { object.chop(1); return object; }; // without its closing brace
@@ -536,7 +813,7 @@ static bool writeBackup(const BackupJob &job, const std::atomic<bool> &stop) {
         QByteArray json;
         if (!d.second.isEmpty()) json = compact(d.second);
         else if (QFile f(d.first); f.open(QIODevice::ReadOnly)) json = recordIn(f.readAll());
-        if (json.isEmpty()) continue;
+        if (json.isEmpty()) { if (leftOut) ++*leftOut; continue; }
         if (!first) out.write(",");
         out.write(json);
         first = false;
@@ -545,7 +822,7 @@ static bool writeBackup(const BackupJob &job, const std::atomic<bool> &stop) {
     first = true;
     for (const auto &m : job.files) {
         QFile f(m.first);
-        if (!f.open(QIODevice::ReadOnly)) continue;
+        if (!f.open(QIODevice::ReadOnly)) { if (leftOut) ++*leftOut; continue; }
         out.write((first ? "" : ",") + open(compact(m.second)) + ",\"data\":\"");
         first = false;
         while (!f.atEnd()) {
@@ -581,69 +858,86 @@ BackupJob Library::backupJob(const QString &path) const {
 
 bool Library::exportBackup(const QString &path, QString *error) const {
     const std::atomic<bool> never{false};
-    if (writeBackup(backupJob(path), never)) return true;
-    if (error) *error = QStringLiteral("Could not write %1").arg(path);
-    return false;
+    int leftOut = 0;
+    const bool ok = writeBackup(backupJob(path), never, &leftOut);
+    if (error && !ok) *error = QStringLiteral("Could not write %1").arg(path);
+    if (error && ok && leftOut) *error = QStringLiteral("Saved, but %1 pages or files could not be read and are not in it.").arg(leftOut);
+    return ok;
 }
 
-bool Library::importBackup(const QString &path, int *restored, QString *error) {
-    bool ok = false;
-    const QJsonObject root = readObject(path, &ok);
-    if (!ok || root.value("app").toString() != "satchel-notes") {
-        if (error) *error = QStringLiteral("This is not a Shadow Note backup file.");
+bool Library::importBackup(const QString &path, int *restored, QString *error, const std::function<void(int)> &progress) {
+    BackupFile b;
+    if (!b.open(path)) {
+        if (error) *error = QStringLiteral("This is not a Shadow Note backup, or it is not complete. Nothing was changed.");
         return false;
     }
     int n = 0;
+    auto tell = [&, all = std::max<qsizetype>(1, b.files() + b.docs())](qsizetype done) { if (progress) progress(int(done * 100 / all)); };
     static const QStringList types{"bag", "group", "book", "section", "page"};
-    for (const QJsonValue &v : root.value("files").toArray()) {
-        const QJsonObject f = v.toObject();
-        if (addFile(f.value("id").toString(), f.value("name").toString("file"),
-                    f.value("type").toString("application/pdf"),
-                    QByteArray::fromBase64(f.value("data").toString().toLatin1()), true)) ++n;
-    }
-    for (const QJsonValue &v : root.value("docs").toArray()) {
-        const QJsonObject d = v.toObject();
-        const QString id = d.value("id").toString();
-        if (!isSafeId(id)) continue;
-        const auto cur = m_docIdx.constFind(id);
-        if (cur != m_docIdx.constEnd() && !isNewer(d, cur->updatedAt, cur->dev)) continue;
-        if (store(Kind::Doc, d)) { ++n; emit localChanged(Kind::Doc, id); emit remoteChanged(Kind::Doc, id); }
-    }
-    for (const QJsonValue &v : root.value("items").toArray()) {
-        QJsonObject it = v.toObject();
+    QList<QJsonObject> items;
+    QSet<QString> back; // emptied here by "Delete forever", and there in the backup
+    for (qsizetype i = 0; i < b.items(); ++i) {
+        const QJsonObject it = b.item(i);
         const QString id = it.value("id").toString();
         if (!isSafeId(id) || !types.contains(it.value("type").toString())) continue;
+        if (m_items.value(id).value("purged").toInt() && !it.value("deleted").toBool()) back.insert(id);
+        items << it;
+    }
+    for (qsizetype i = 0; i < b.files(); ++i) {
+        tell(i);
+        if (takeFile(b.file(i), true)) ++n;
+    }
+    for (qsizetype i = 0; i < b.docs(); ++i) {
+        tell(b.files() + i);
+        QJsonObject d = b.doc(i);
+        const QString id = d.value("id").toString();
+        if (!isSafeId(id)) continue;
+        if (const auto cur = m_docIdx.constFind(id); cur != m_docIdx.constEnd()) {
+            const bool newer = isNewer(d, cur->updatedAt, cur->dev);
+            if (back.contains(id)) d = stamped(Kind::Doc, d);
+            else if (cur->updatedAt == d.value("updatedAt").toDouble() && cur->dev == d.value("dev").toString()) continue;
+            else {
+                const QJsonObject ours = doc(id, false);
+                keepVersion(newer ? ours : d, newer ? d : ours);
+                if (!newer) continue;
+            }
+        }
+        if (store(Kind::Doc, d)) { ++n; emit localChanged(Kind::Doc, id); emit remoteChanged(Kind::Doc, id); }
+    }
+    for (const QJsonObject &it : std::as_const(items)) {
+        const QString id = it.value("id").toString();
         const QJsonObject mine = m_items.value(id);
         const bool wasDeleted = mine.value("deleted").toBool();
         const auto cur = m_itemIdx.constFind(id);
         const bool newer = cur == m_itemIdx.constEnd() || isNewer(it, cur->updatedAt, cur->dev);
         if (wasDeleted && !it.value("deleted").toBool()) { // deleted items come back
-            QJsonObject back = newer ? it : mine;
-            back.insert("deleted", false);
-            back.remove("purged");
-            if (saveLocal(Kind::Item, back)) ++n;
+            QJsonObject o = newer ? it : mine;
+            o.insert("deleted", false);
+            o.remove("purged");
+            if (saveLocal(Kind::Item, o)) ++n;
         } else if (newer && store(Kind::Item, it)) {
             ++n;
             emit localChanged(Kind::Item, id);
         }
     }
+    tell(b.files() + b.docs());
     if (restored) *restored = n;
     emit treeChanged();
     return true;
 }
 
-void Library::autoBackup(int keep) {
+void Library::autoBackup() {
     if (m_items.isEmpty() || m_backup.activeThreadCount()) return;
     QDir d(m_dir);
     d.mkpath("backups");
     d.cd("backups");
     const QString name = "shadow-note-backup-" + QDate::currentDate().toString("yyyy-MM-dd") + ".json";
-    auto prune = [folder = d.path(), keep] {
+    auto prune = [folder = d.path(), data = m_dir] {
         QDir dir(folder);
-        QStringList all = dir.entryList({"shadow-note-backup-*.json"}, QDir::Files, QDir::Name);
-        while (all.size() > keep) dir.remove(all.takeFirst());
+        for (const QString &n : spareBackups(dir.entryList({"shadow-note-backup-*.json"}, QDir::Files))) dir.remove(n);
+        pruneVersions(data);
     };
-    if (d.exists(name)) { prune(); return; }
+    if (d.exists(name)) { m_backup.start(prune); return; }
     m_stopBackup = false;
     m_backup.start([this, prune, job = backupJob(d.filePath(name))] {
         if (writeBackup(job, m_stopBackup)) prune();

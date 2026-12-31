@@ -126,6 +126,11 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     connect(m_panes, &Panes::addPdf, this, &MainWindow::addPdfPage);
     connect(m_panes, &Panes::addOneNote, this, &MainWindow::addOneNote);
     connect(m_panes, &Panes::toast, this, &MainWindow::toast);
+    connect(m_panes, &Panes::showVersions, this, [this](const QString &id) {
+        for (PageView *p : {m_main, m_side})
+            if (p) p->save();
+        VersionsDialog(m_lib, id, this).exec();
+    });
 
     // one refresh for many changes in a row
     auto *tree = new QTimer(this);
@@ -157,7 +162,18 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
             if (p) p->save();
     });
     connect(server, &SyncServer::devicesChanged, this, &MainWindow::updateCloud);
-    connect(lib, &Library::writeFailed, this, [this] { toast("Could not save the page — check the disk"); });
+    connect(lib, &Library::writeFailed, this, [this] { toast("Could not save — check the disk. It is tried again every few seconds."); });
+    connect(lib, &Library::versionKept, this, [this](const QString &id) {
+        if (!m_lib->isAlive(id)) return; // a page in the bin, or the list of templates
+        const QString t = m_lib->item(id).value("title").toString();
+        toast("Another copy of “" + (t.isEmpty() ? "Untitled page" : t) + "” was kept: right-click the page › Older versions");
+    });
+    if (!lib->problems().isEmpty())
+        QTimer::singleShot(1500, this, [this] {
+            const QString text = "Some files were damaged — see Settings › Storage";
+            if (m_tray && !isVisible()) m_tray->showMessage("Shadow Note", text);
+            else toast(text);
+        });
     connect(&Theme::get(), &Theme::changed, this, &MainWindow::restyle);
     connect(&Theme::get(), &Theme::pensChanged, this, [this] { rebuildPenButtons(); syncButtons(); });
     connect(qApp, &QCoreApplication::aboutToQuit, this, &MainWindow::saveAll);
@@ -1267,9 +1283,23 @@ void MainWindow::toggleFullScreen() {
 }
 
 void MainWindow::quit() {
+    if (!readyToQuit()) { showFromTray(); return; }
     m_quitting = true;
     close();
     qApp->quit();
+}
+
+bool MainWindow::readyToQuit() {
+    saveAll();
+    while (!m_lib->flush()) {
+        const auto answer = QMessageBox::warning(this, "Not everything is saved",
+                                                 "Some pages could not be written to the disk (is it full?).\n"
+                                                 "If you quit now, what you wrote on them last is lost.",
+                                                 QMessageBox::Retry | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Retry);
+        if (answer == QMessageBox::Discard) return true;
+        if (answer != QMessageBox::Retry) return false;
+    }
+    return true;
 }
 
 void MainWindow::saveAll() {
@@ -1323,6 +1353,7 @@ void MainWindow::closeEvent(QCloseEvent *e) {
         }
         return;
     }
+    if (!m_quitting && !readyToQuit()) { e->ignore(); return; }
     e->accept();
     qApp->quit();
 }

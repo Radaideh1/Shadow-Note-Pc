@@ -21,6 +21,13 @@ public:
     RecycleDialog(Library *lib, QWidget *parent);
 };
 
+/// Older copies of one page: those another device's changes replaced, and those in the daily backups.
+class VersionsDialog : public QDialog {
+    Q_OBJECT
+public:
+    VersionsDialog(Library *lib, const QString &page, QWidget *parent);
+};
+
 class TemplatesDialog : public QDialog {
     Q_OBJECT
 public:

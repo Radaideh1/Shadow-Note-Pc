@@ -98,7 +98,7 @@ public:
     void setZoom(double z, const QPoint &anchor = {-1, -1});
     void fitWidth();
     bool readOnly() const { return m_readOnly; }
-    void setReadOnly(bool on);
+    void setReadOnly(bool on); // a page that could not be read stays so whatever is asked
     void toolsChanged();
     void trimMemory(); // the window is put away: drop what can be drawn again
 
@@ -273,7 +273,7 @@ private:
     ToolState *m_tools;
     QGraphicsScene m_scene;
     QString m_id;
-    bool m_pdfPage = false, m_readOnly = false, m_dirty = false, m_loading = false;
+    bool m_pdfPage = false, m_readOnly = false, m_reading = false, m_unread = false, m_dirty = false, m_loading = false;
     QJsonObject m_docRaw, m_paper;
     PageData m_data;
     QList<PdfRect> m_pdfRects;

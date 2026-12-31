@@ -59,6 +59,7 @@ signals:
     void openAside(const QString &id);
     void addPdf(const QString &sectionId);
     void addOneNote(const QString &sectionId);
+    void showVersions(const QString &id);
     void toast(const QString &text);
 
 protected:

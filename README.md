@@ -27,7 +27,7 @@ You can use the PC app alone. The iPad is optional.
 - **OneNote import:** open `.one` files with their ink, text, tables and pictures.
 - **Paper:** ruled, grid or dotted, in several colours, with optional A4 guides.
 - **21 themes**, 14 of them with pictures.
-- **Also:** split view, search in all books (`Ctrl+F`), full screen (`F11`), a recycle bin and daily backups.
+- **Also:** split view, search in all books (`Ctrl+F`), full screen (`F11`), a recycle bin, older versions of a page and daily backups.
 
 ## Install on Windows
 
@@ -149,8 +149,12 @@ From now on, syncing is automatic. If the PC is off, keep writing: the iPad save
 
 - Your notes are in `Documents\Shadow Note\shadow-data`. Every page is its own file. **Settings › Storage** opens the folder and
   lets you choose another one.
-- A backup is made every day in the `backups` folder inside it, and the last 14 are kept. The daily backups are on the same disk,
-  so use **Settings › Storage › Export backup…** now and then to save a copy somewhere else.
+- A backup is made every day in the `backups` folder inside it. The last 7 are kept, then one a week for a month and one a month
+  for 3 months. The daily backups are on the same disk, so use **Settings › Storage › Export backup…** now and then to save a copy somewhere else.
+- **If a page changed on two devices at once**, the newest copy is shown and the other is kept: right-click the page ›
+  **Older versions…** to look at it and bring it back. The same window can look for the page in the daily backups.
+- **If a file is damaged** (a crash, a bad disk), it is moved to the `damaged` folder and the page is taken from the last daily
+  backup by itself. **Settings › Storage** tells what was found.
 - The notes are separate from the program, so deleting or replacing the program folder does not delete them.
 
 ## Update to a newer version

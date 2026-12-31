@@ -596,6 +596,8 @@ void PageView::reload() {
     const QJsonObject item = m_lib->item(m_id);
     m_pdfPage = item.value("kind").toString() == "pdf";
     m_docRaw = m_id.isEmpty() ? QJsonObject() : m_lib->doc(m_id);
+    m_unread = !m_id.isEmpty() && m_lib->unreadable(m_id);
+    m_readOnly = m_reading || m_unread;
     if (m_docRaw.isEmpty() && !m_id.isEmpty()) m_docRaw = {{"id", m_id}, {"paper", Theme::get().newPagePaper()}};
     m_paper = defaultPaper();
     const QJsonObject p = m_docRaw.value("paper").toObject();
@@ -710,6 +712,17 @@ void PageView::rebuild() {
             m_date->setBrush(textStyle().mute);
             placeDate();
             m_date->setZValue(6);
+        }
+        if (m_unread) {
+            QFont f(qApp->font().family());
+            f.setPixelSize(16);
+            auto *t = m_scene.addText("This page is not empty: its file could not be read, so it is locked and nothing is saved over it.\n"
+                                      "Quit Shadow Note from the tray and open it again. If the file is damaged, the page is then taken "
+                                      "from the last daily backup.", f);
+            t->setTextWidth(420);
+            t->setDefaultTextColor(inkColor());
+            t->setPos(64, 130);
+            t->setZValue(9);
         }
         if (!focusedId.isEmpty() && m_boxes.contains(focusedId)) m_boxes.value(focusedId)->setFocus();
     }
@@ -1244,7 +1257,8 @@ void PageView::setPaper(const QString &key, const QJsonValue &v) {
 }
 
 void PageView::setReadOnly(bool on) {
-    m_readOnly = on;
+    m_reading = on;
+    m_readOnly = on || m_unread;
     commitTexts();
     m_scene.clearFocus();
     rebuild();

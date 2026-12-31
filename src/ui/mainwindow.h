@@ -27,6 +27,8 @@ public:
     void toggleFullScreen();
     /// Everything not yet on disk, now: closing, quitting, the computer shutting down.
     void saveAll();
+    /// Everything is on disk, or you chose to quit without it.
+    bool readyToQuit();
     /// Open a PDF handed to the program (drag and drop, "Open with").
     void importPdf(const QString &path, const QString &sectionId = {});
     /// Pages from OneNote (.one): one goes into the section, several get a section of their own.

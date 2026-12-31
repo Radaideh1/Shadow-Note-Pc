@@ -106,6 +106,7 @@ int main(int argc, char **argv) {
     lib.setDevice("perf");
     if (!lib.open(data)) return 1;
     ms("start: open the library", since(t));
+    line("problems / things without a place", QString("%1 / %2").arg(lib.problems().size()).arg(lib.strays().size()));
 
     // the pages, heaviest first
     QStringList pages;
@@ -148,11 +149,11 @@ int main(int argc, char **argv) {
 
     // ---- every page once
     QList<double> times;
-    for (const QString &id : std::as_const(pages)) {
+    for (const QString &id : pages.mid(0, 200)) { // the heaviest ones are enough to know
         times << open(id);
         QTest::qWait(20);
     }
-    spread("open a page (all of them)", times);
+    spread("open a page (200 heaviest)", times);
     mem("memory after visiting all pages");
     QList<double> heavy;
     for (int i = 0; i < 5; ++i) {
@@ -280,6 +281,21 @@ int main(int argc, char **argv) {
     lib.waitForBackup();
     ms("daily backup: finished after", since(t));
     mem("memory after backup");
+    {
+        const QDir dir(data + "/backups");
+        const QStringList all = dir.entryList({"*.json"}, QDir::Files, QDir::Name);
+        QTemporaryDir fresh;
+        sn::Library other;
+        other.setDevice("perf2");
+        other.open(fresh.path());
+        since(t);
+        int n = 0;
+        const bool ok = !all.isEmpty() && other.importBackup(dir.filePath(all.last()), &n);
+        ms(QString("import that backup: %1, %2 things").arg(ok ? "done" : "FAILED").arg(n), since(t));
+        line("the same as here", other.ids(sn::Kind::Doc).size() == lib.ids(sn::Kind::Doc).size() && other.fileIds().size() == lib.fileIds().size()
+                                     && other.ids(sn::Kind::Item).size() == lib.ids(sn::Kind::Item).size() ? "yes" : "NO");
+        mem("memory after importing");
+    }
 
     // ---- a new device taking everything
     server.start(18798);

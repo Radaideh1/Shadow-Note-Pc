@@ -1051,8 +1051,8 @@ void PageView::newTemplateFromPage() {
     images << QJsonObject{{"id", newId()}, {"name", name.left(80)}, {"tpl", 1}, {"w", w}, {"h", h}, {"x", 0}, {"y", 0},
                           {"src", "data:image/svg+xml;base64," + QString::fromLatin1(svg.toUtf8().toBase64())}};
     lib.insert("images", images);
-    m_lib->saveLocal(Kind::Doc, lib);
-    emit toast("Saved to My templates");
+    const bool saved = m_lib->saveLocal(Kind::Doc, lib);
+    emit toast(saved ? "Saved to My templates" : "Could not save the template");
 }
 
 // ---------------------------------------------------------------- keys, wheel, drop

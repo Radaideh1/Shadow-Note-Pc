@@ -2,6 +2,10 @@
 #include "pickers.h"
 #include "skin.h"
 #include "theme.h"
+#include "core/backupfile.h"
+#include "core/fold.h"
+#include "core/parallel.h"
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QCheckBox>
 #include <QClipboard>
@@ -24,7 +28,9 @@
 #include <QListWidget>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMutex>
 #include <QPainter>
+#include <QProgressDialog>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
@@ -267,7 +273,10 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
         const QString path = QFileDialog::getSaveFileName(this, "Export backup", QDir::home().filePath(name), "Backup (*.json)");
         if (path.isEmpty()) return;
         QString err;
-        QMessageBox::information(this, "Backup", lib->exportBackup(path, &err) ? "Saved." : err);
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        const bool ok = lib->exportBackup(path, &err);
+        QApplication::restoreOverrideCursor();
+        QMessageBox::information(this, "Backup", ok && err.isEmpty() ? "Saved." : err);
     });
     auto *imp = button("Import backup…", row2);
     connect(imp, &QPushButton::clicked, this, [this, lib] {
@@ -275,13 +284,20 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
         if (path.isEmpty()) return;
         QString err;
         int n = 0;
-        QMessageBox::information(this, "Backup", lib->importBackup(path, &n, &err) ? QString("%1 things restored.").arg(n) : err);
+        QProgressDialog wait("Restoring the backup…", {}, 0, 100, this);
+        wait.setWindowTitle("Backup");
+        wait.setWindowModality(Qt::ApplicationModal);
+        wait.setMinimumDuration(400);
+        const bool ok = lib->importBackup(path, &n, &err, [&wait](int percent) { wait.setValue(percent); });
+        QMessageBox::information(this, "Backup", ok ? QString("%1 things restored.\n\nPages you changed after this backup stay as they are now. "
+                                                                                                       "Their copies in the backup are under right-click › Older versions.").arg(n) : err);
     });
     row2->addStretch();
     tl->addLayout(row2);
-    tl->addWidget(note("A dated backup is also made every day in the <b>backups</b> folder (the last 14 are kept)."));
+    tl->addWidget(note("A dated backup is also made every day in the <b>backups</b> folder (the last 7 are kept, then one a week for a month, "
+                       "then one a month for 3 months)."));
     if (!lib->problems().isEmpty())
-        tl->addWidget(note("<b>Unreadable files were skipped:</b><br>" + lib->problems().mid(0, 12).join("<br>").toHtmlEscaped()));
+        tl->addWidget(note("<b>Found at start:</b><br>" + lib->problems().mid(0, 12).join("<br>").toHtmlEscaped()));
     else
         tl->addWidget(note("Integrity check at start: all files were read."));
     tl->addStretch();
@@ -343,6 +359,13 @@ RecycleDialog::RecycleDialog(Library *lib, QWidget *parent) : QDialog(parent) {
             const QString id = o.value("id").toString();
             auto *it = new QListWidgetItem(o.value("type").toString() + "  ·  " + lib->path(id).join("  ›  "), list);
             it->setData(Qt::UserRole, id);
+        }
+        // not deleted, but what they were in is gone: nowhere else would they be seen
+        for (const QJsonObject &o : lib->strays()) {
+            const QString title = o.value("title").toString();
+            auto *it = new QListWidgetItem(o.value("type").toString() + "  ·  " + (title.isEmpty() ? "Untitled" : title) + "  (lost its place)", list);
+            it->setToolTip("What it was in is missing. Restore puts it in a bag called Recovered.");
+            it->setData(Qt::UserRole, o.value("id").toString());
         }
     };
     fill();
@@ -521,6 +544,165 @@ TemplatesDialog::TemplatesDialog(Library *lib, bool lightPage, QWidget *parent) 
     fill();
 }
 
+// A page as a small picture, on white paper.
+static QPixmap pagePicture(const QJsonObject &page, QSize size, double ratio) {
+    const rich::Style style{QColor("#1d1d1f"), QColor("#8a6a10"), QColor("#6e6e73"), 18, kTextLine};
+    QList<Stroke> strokes;
+    QRectF all(0, 0, 500, 300);
+    for (const QJsonValue &v : page.value("strokes").toArray()) {
+        strokes << Stroke::fromJson(v.toObject());
+        all |= strokes.last().box;
+    }
+    const QJsonArray images = page.value("images").toArray();
+    std::vector<std::pair<std::unique_ptr<QTextDocument>, QPointF>> texts;
+    for (const QJsonValue &v : page.value("blocks").toArray()) {
+        const QJsonObject b = v.toObject();
+        auto doc = std::make_unique<QTextDocument>();
+        rich::load(doc.get(), b.value("html").toString(), ownStyle(b, style));
+        for (const QJsonValue &i : images)
+            if (i.toObject().value("in") == b.value("id")) rich::givePicture(doc.get(), i.toObject());
+        doc->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
+        const QPointF at(b.value("x").toDouble(), b.value("y").toDouble());
+        all |= QRectF(at, doc->size());
+        texts.emplace_back(std::move(doc), at);
+    }
+    QList<QJsonObject> pdfs;
+    for (const QJsonValue &v : page.value("pdfs").toArray()) pdfs << v.toObject();
+    const QList<PdfRect> sheets = pdfRects(pdfs, false);
+    for (const QJsonValue &i : images) all |= imageRect(i.toObject());
+    for (const PdfRect &r : sheets) all |= r.rect;
+
+    QPixmap px(size * ratio);
+    px.setDevicePixelRatio(ratio);
+    px.fill(Qt::white);
+    QPainter g(&px);
+    g.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    // a very long page is shown from its top
+    const double k = std::min(size.width() / (all.right() + 20), 1.0);
+    g.scale(k, k);
+    for (const PdfRect &r : sheets) {
+        g.fillRect(r.rect, QColor("#ececef"));
+        g.drawText(r.rect, Qt::AlignCenter, "PDF");
+    }
+    for (const QJsonValue &i : images)
+        if (const QJsonObject o = i.toObject(); !standsInText(o)) paintImage(g, o, loadPicture(o, true, false).get());
+    for (const auto &t : texts) {
+        g.save();
+        g.translate(t.second);
+        QAbstractTextDocumentLayout::PaintContext c;
+        c.palette.setColor(QPalette::Text, style.ink);
+        t.first->documentLayout()->draw(&g, c);
+        g.restore();
+    }
+    for (const Stroke &s : std::as_const(strokes)) {
+        g.setOpacity(s.hl ? 0.38 : 1);
+        paintStroke(g, s, style.ink);
+    }
+    return px;
+}
+
+VersionsDialog::VersionsDialog(Library *lib, const QString &page, QWidget *parent) : QDialog(parent) {
+    const QString title = lib->item(page).value("title").toString();
+    setWindowTitle("Older versions of “" + (title.isEmpty() ? "Untitled page" : title) + "”");
+    resize(820, 560);
+    auto *l = new QVBoxLayout(this);
+    l->addWidget(note("When a page changes on two devices, the newest copy is shown and the other is kept here. "
+                      "Bringing one back keeps the page as it is now here too."));
+    auto *middle = new QHBoxLayout;
+    auto *list = new QListWidget;
+    list->setFixedWidth(270);
+    auto *preview = new QLabel;
+    preview->setObjectName("preview");
+    preview->setAlignment(Qt::AlignCenter);
+    preview->setMinimumSize(500, 400);
+    middle->addWidget(list);
+    middle->addWidget(preview, 1);
+    l->addLayout(middle, 1);
+    auto *row = new QHBoxLayout;
+    auto *back = button("Bring this one back", row);
+    auto *look = button("Look in the daily backups", row);
+    row->addStretch();
+    auto *close = button("Close", row);
+    l->addLayout(row);
+    connect(close, &QPushButton::clicked, this, &QDialog::accept);
+
+    auto records = std::make_shared<QHash<QListWidgetItem *, QJsonObject>>(); // those found in backups
+    auto versions = std::make_shared<QHash<QListWidgetItem *, Library::Version>>();
+    auto seen = std::make_shared<QSet<QString>>(); // the same copy is in many backups
+    auto add = [=](double at, const QString &dev, const QString &from) -> QListWidgetItem * {
+        const QString key = QString::number(qint64(at)) + dev;
+        if (seen->contains(key)) return nullptr;
+        seen->insert(key);
+        const QString who = dev == lib->device() ? "this PC" : dev.startsWith("ipad", Qt::CaseInsensitive) ? "iPad" : "another device";
+        auto *it = new QListWidgetItem(QLocale().toString(QDateTime::fromMSecsSinceEpoch(qint64(at)), "d MMM yyyy, HH:mm") + "\n" + who + from, list);
+        return it;
+    };
+    seen->insert(QString::number(qint64(lib->updatedAt(Kind::Doc, page))) + lib->doc(page, false).value("dev").toString());
+    for (const Library::Version &v : lib->versions(page))
+        if (auto *it = add(v.updatedAt, v.dev, {})) versions->insert(it, v);
+
+    auto record = [=](QListWidgetItem *it) {
+        return versions->contains(it) ? lib->version(versions->value(it)) : records->value(it);
+    };
+    auto show = [=, this] {
+        QListWidgetItem *it = list->currentItem();
+        back->setEnabled(it);
+        if (it) preview->setPixmap(pagePicture(record(it), {500, 440}, devicePixelRatioF()));
+        else preview->setText(list->count() ? QString() : "No older copy of this page is kept.\nThe daily backups may have one.");
+    };
+    connect(list, &QListWidget::currentItemChanged, this, show);
+    list->setCurrentRow(0);
+    show();
+    connect(back, &QPushButton::clicked, this, [=, this] {
+        QListWidgetItem *it = list->currentItem();
+        if (!it) return;
+        if (lib->restoreVersion(page, record(it))) accept();
+        else QMessageBox::warning(this, "Older versions", "This copy could not be brought back. The page is as it was.");
+    });
+
+    // the backups are large: they are gone through on another thread, the newest first
+    struct Found {
+        QMutex lock;
+        QList<QPair<QString, QJsonObject>> docs; // the date of the backup, and the page in it
+        std::atomic<bool> stop{false}, done{false};
+    };
+    auto found = std::make_shared<Found>();
+    connect(this, &QObject::destroyed, [found] { found->stop = true; });
+    connect(look, &QPushButton::clicked, this, [=, this] {
+        look->setEnabled(false);
+        look->setText("Looking…");
+        QThreadPool::globalInstance()->start([found, page, folder = lib->dir() + "/backups"] {
+            const QDir d(folder);
+            for (const QString &name : d.entryList({"shadow-note-backup-*.json"}, QDir::Files, QDir::Name | QDir::Reversed)) {
+                BackupFile b;
+                if (found->stop) break;
+                if (!b.open(d.filePath(name))) continue;
+                for (qsizetype i = 0; i < b.docs() && !found->stop; ++i) {
+                    if (!b.docMentions(i, page.toLatin1())) continue;
+                    const QJsonObject o = b.doc(i);
+                    if (o.value("id").toString() != page) continue;
+                    QMutexLocker hold(&found->lock);
+                    found->docs << qMakePair(name.mid(19, 10), o);
+                    break;
+                }
+            }
+            found->done = true;
+        });
+        auto *poll = new QTimer(this);
+        connect(poll, &QTimer::timeout, this, [=] {
+            const bool done = found->done;
+            QMutexLocker hold(&found->lock);
+            for (const auto &[date, doc] : std::exchange(found->docs, {}))
+                if (auto *it = add(doc.value("updatedAt").toDouble(), doc.value("dev").toString(), ", in the backup of " + date)) records->insert(it, doc);
+            if (!list->currentItem()) list->setCurrentRow(0);
+            if (!done) return;
+            look->setText("All backups were searched");
+            poll->stop();
+        });
+        poll->start(100);
+    });
+}
+
 SearchDialog::SearchDialog(Library *lib, QWidget *parent) : QDialog(parent) {
     setWindowTitle("Search");
     resize(560, 480);
@@ -530,40 +712,86 @@ SearchDialog::SearchDialog(Library *lib, QWidget *parent) : QDialog(parent) {
     l->addWidget(edit);
     auto *list = new QListWidget;
     l->addWidget(list, 1);
+    auto *status = note({});
+    status->setObjectName("status");
+    l->addWidget(status);
 
-    // the text of every page is read once, when the dialog opens
-    struct Hit { QString page, block, text, where; };
-    auto index = std::make_shared<QList<Hit>>();
+    // Titles are at hand. The text of every page is read once, on other threads, when the dialog opens.
+    struct Hit { QString page, block, text, folded, where; };
+    struct Index {
+        QList<Hit> titles, words;
+        std::atomic<bool> stop{false}, done{false}; // `words` belongs to the reader until done
+    };
+    auto index = std::make_shared<Index>();
+    struct Source { QString id, where; std::function<QByteArray()> read; };
+    QList<Source> sources;
     for (const QString &id : lib->ids(Kind::Item)) {
         const QJsonObject o = lib->item(id);
         const QString type = o.value("type").toString();
         if ((type != "page" && type != "section" && type != "book") || !lib->isAlive(id)) continue;
-        const QString where = lib->path(id).join("  ›  ");
-        index->append({id, {}, o.value("title").toString(), where});
-        if (type == "book") continue;
-        for (const QJsonValue &v : lib->doc(id, false).value("blocks").toArray()) {
-            const QJsonObject b = v.toObject();
-            const QString html = b.value("html").toString();
-            static const QRegularExpression first("data-id=\"([A-Za-z0-9_-]+)\"");
-            index->append({id, first.match(html).captured(1), rich::plainText(html), where});
-        }
+        const QString where = lib->path(id).join("  ›  "), title = o.value("title").toString();
+        index->titles.append({id, {}, title, foldText(title), where});
+        if (type != "book" && lib->has(Kind::Doc, id)) sources.append({id, where, lib->docReader(id)});
     }
-    connect(edit, &QLineEdit::textChanged, this, [list, index](const QString &q) {
-        list->clear();
-        const QString want = q.trimmed();
-        if (want.isEmpty()) return;
-        for (const Hit &h : std::as_const(*index)) {
-            const qsizetype at = h.text.indexOf(want, 0, Qt::CaseInsensitive);
-            if (at < 0) continue;
-            const QString snippet = h.text.mid(std::max<qsizetype>(0, at - 30), 90).simplified();
-            auto *it = new QListWidgetItem(snippet + "\n" + h.where, list);
-            it->setData(Qt::UserRole, h.page);
-            it->setData(Qt::UserRole + 1, h.block);
-            if (list->count() >= 200) break;
-        }
-        if (list->count()) list->setCurrentRow(0);
+    std::sort(index->titles.begin(), index->titles.end(), [](const Hit &a, const Hit &b) { return a.where < b.where; });
+    std::sort(sources.begin(), sources.end(), [](const Source &a, const Source &b) { return a.where < b.where; });
+    connect(this, &QObject::destroyed, [index] { index->stop = true; });
+    QThreadPool::globalInstance()->start([index, sources] {
+        QList<QList<Hit>> of(sources.size());
+        QList<Hit> *slot = of.data();
+        parallelFor(sources.size(), [&](qsizetype i) {
+            if (index->stop) return;
+            const Source &s = sources.at(i);
+            const QByteArray text = s.read();
+            if (!text.contains("\"html\"")) return; // only handwriting: nothing to read in it
+            for (const QJsonValue &v : QJsonDocument::fromJson(text).object().value("blocks").toArray()) {
+                const QString html = v.toObject().value("html").toString();
+                static const QRegularExpression first("data-id=\"([A-Za-z0-9_-]+)\"");
+                const QString words = rich::plainText(html);
+                slot[i].append({s.id, first.match(html).captured(1), words, foldText(words), s.where});
+            }
+        });
+        for (const QList<Hit> &h : std::as_const(of)) index->words += h;
+        index->done = true;
     });
-    auto go = [this, list, lib] {
+    auto search = [=] {
+        list->clear();
+        const QString want = foldText(edit->text().trimmed());
+        const bool done = index->done;
+        if (want.isEmpty()) { status->clear(); return; }
+        qsizetype n = 0;
+        auto through = [&](const QList<Hit> &hits) {
+            for (const Hit &h : hits) {
+                const qsizetype at = h.folded.indexOf(want);
+                if (at < 0 || ++n > 200) continue;
+                QList<int> places;
+                foldText(h.text, &places);
+                const QString snippet = h.text.mid(std::max(0, places.at(at) - 30), 90).simplified();
+                auto *it = new QListWidgetItem(snippet + "\n" + h.where, list);
+                it->setData(Qt::UserRole, h.page);
+                it->setData(Qt::UserRole + 1, h.block);
+            }
+        };
+        through(index->titles);
+        if (done) through(index->words);
+        if (list->count()) list->setCurrentRow(0);
+        status->setText(!done ? "Reading the pages…" : !n ? "Nothing was found." : n > 200 ? QString("The first 200 of %1 results. Type more to narrow them down.").arg(n)
+                              : n == 1 ? "1 result" : QString("%1 results").arg(n));
+    };
+    auto *wait = new QTimer(this); // for a pause in the typing
+    wait->setSingleShot(true);
+    wait->setInterval(120);
+    connect(wait, &QTimer::timeout, this, search);
+    connect(edit, &QLineEdit::textChanged, wait, qOverload<>(&QTimer::start));
+    auto *reading = new QTimer(this);
+    connect(reading, &QTimer::timeout, this, [=] {
+        if (!index->done) return;
+        reading->stop();
+        if (!edit->text().isEmpty()) search();
+    });
+    reading->start(50);
+    auto go = [=, this] {
+        if (wait->isActive()) { wait->stop(); search(); } // Enter right after the last letter
         QListWidgetItem *it = list->currentItem();
         if (!it) return;
         const QString id = it->data(Qt::UserRole).toString();

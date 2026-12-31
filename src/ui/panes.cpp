@@ -495,6 +495,7 @@ void Panes::menu(const QString &id, const QPoint &at) {
             emit toast("Page link copied — paste it anywhere with Ctrl+V");
         });
     }
+    if (type == "page" || type == "section") m.addAction("Older versions…", this, [this, id] { emit showVersions(id); });
     m.addSeparator();
     m.addAction("Rename\tF2", this, [this, id] { rename(id); });
     QMenu *colors = m.addMenu("Colour");
