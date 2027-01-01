@@ -906,7 +906,7 @@ void MainWindow::resizeEvent(QResizeEvent *e) {
 void MainWindow::layoutPanes() {
     if (!m_panes) return;
     const int pages = m_side ? 2 : 1;
-    const bool floating = width() < 820 + 280 * pages; // the three columns and a page to write on, or two
+    const bool floating = width() < 720 + 280 * pages; // the three columns and a page to write on, or two
     auto *body = static_cast<QHBoxLayout *>(m_body->layout());
     if (floating != m_floating) {
         m_floating = floating;
