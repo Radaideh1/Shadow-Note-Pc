@@ -1,6 +1,7 @@
 #include "theme.h"
 #include "skin.h"
 #include "core/library.h"
+#include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -26,6 +27,10 @@ const QList<Palette> &palettes() {
         {"forest", "Forest", 0x121815, 0x19211d, 0x1d2621, 0x161d19, 0x2b3631, 0xdde5df, 0x8a9991, 0x242e29, 0x2d3933, 0x17201b, 0x0f1411, true},
         {"night", "Night blue", 0x10151f, 0x161e2d, 0x1a2334, 0x141b28, 0x29344a, 0xdce3ee, 0x8590a6, 0x212b3f, 0x29354d, 0x141b28, 0x0c111a, true},
         // the looks with pictures: skin.cpp has their walls, frames and pictures
+        {"sakura", "Sakura", 0xf0e6df, 0xe3dfde, 0xf6efea, 0xe9e0db, 0x8a99ad, 0x14202e, 0x46546a, 0xddd0d3, 0xe3bcc8, 0xe8e1db, 0xb9c3cf, false},
+        {"washi", "Washi", 0xd9bf9e, 0xc9ab8a, 0xe2cbad, 0xd0b292, 0x7a5d45, 0x1f1510, 0x503828, 0xcfae89, 0xd9a088, 0xc3a686, 0x9c8067, false},
+        {"moonlit", "Moonlit shore", 0x0a1a27, 0x081825, 0x10222f, 0x0b1b27, 0x3b4a57, 0xf3dfbe, 0xb0a48e, 0x132a3a, 0x3a2426, 0x071724, 0x04101a, true},
+        {"ame", "Rainy street", 0x161819, 0x131517, 0x1e2021, 0x131518, 0x3a3833, 0xf1e2c4, 0xaaa08c, 0x24241f, 0x3a3122, 0x131517, 0x0b0c0d, true},
         {"space", "Space station", 0x0a0e0c, 0x0d120f, 0x141914, 0x0b100d, 0x4a3626, 0xf4e6cf, 0xa89a86, 0x1f2019, 0x33260f, 0x071512, 0x040d0b, true},
         {"cockpit", "Cockpit", 0x120d0a, 0x0d1512, 0x141c18, 0x0d1512, 0x5a4236, 0xf4e2c8, 0xab9a84, 0x1f2722, 0x3a240f, 0x061712, 0x040f0c, true},
         {"observatory", "Observatory", 0x0d0906, 0x120d0a, 0x1a130e, 0x100c0a, 0x4a3322, 0xf7ead2, 0xab9b86, 0x241a12, 0x3a2412, 0x0d0d0c, 0x070605, true},
@@ -154,6 +159,29 @@ QColor Theme::accent(const QString &look) const {
     return QColor(m_prefs.value(accentKey(look), k ? k->accent.name() : QString("#d4a72c")).toString());
 }
 QColor Theme::onAccent() const { return isLight(accent()) ? QColor(0x14, 0x14, 0x16) : QColor(Qt::white); }
+QColor Theme::barInk() const {
+    const Skin *k = skin();
+    return c(k && k->paper ? k->bandInk : p().ink);
+}
+
+// a book's letters, with Arabic ones that go with them
+static const QStringList &bookLetters() {
+    static const QStringList l{"Cambria", "Source Serif 4", "Noto Serif", "Noto Naskh Arabic", "IBM Plex Sans Arabic"};
+    return l;
+}
+
+QFont Theme::names(int pixels, int weight) const {
+    QFont f = qApp->font();
+    const Skin *k = skin();
+    if (k && k->paper) {
+        f.setFamilies(bookLetters());
+        ++pixels; // they are smaller at the same size
+    }
+    f.setPixelSize(pixels);
+    // light letters on dark paper look heavier by themselves
+    f.setWeight(k && k->paper && p().dark ? QFont::Normal : QFont::Weight(weight));
+    return f;
+}
 void Theme::setMode(const QString &id) { m_prefs.setValue("theme/mode", id); emit changed(); }
 void Theme::setAccent(const QString &hex) { m_prefs.setValue(accentKey(mode()), hex); emit changed(); }
 
@@ -186,17 +214,15 @@ QMainWindow, QDialog { background: @bg; }
 #books { background: @pane2; border: 0; border-right: 1px solid @line; }
 #sections { background: @pane; border: 0; border-right: 1px solid @line; }
 #rail { background: @rib; border-right: 1px solid @line; }
-#paneHead { font-size: 15px; font-weight: 700; padding: 12px 10px 6px 12px; }
+#paneHead { font-size: 17px; font-weight: 700; }
+#dots { padding: 3px; }
 QToolButton#arrow { padding: 5px 3px; color: @mute; }
-#adder { border: 1px solid @line; padding: 6px 4px; font-weight: 600; }
+#adder { border: 1px solid @line; border-radius: 10px; padding: 6px 4px; min-height: 22px; font-size: 14px; font-weight: 600; }
 #adder:hover { background: @hov; border-color: @acc; }
-#adder[main="true"] { background: @acc; color: @onacc; border-color: @acc; }
 #grip { background: @pane; border-right: 1px solid @line; }
 #grip:hover, QSplitter::handle:hover { background: @acc; }
-QTreeWidget { outline: 0; show-decoration-selected: 0; selection-background-color: transparent; selection-color: @ink; padding: 0 4px; }
-QTreeWidget::item { min-height: 34px; border-radius: 7px; padding: 1px 4px; border-left: 3px solid transparent; }
-QTreeWidget::item:hover { background: @hov; }
-QTreeWidget::item:selected { background: @selb; color: @ink; border-left: 3px solid @acc; }
+QTreeWidget { outline: 0; show-decoration-selected: 0; selection-background-color: transparent; selection-color: @ink; }
+QTreeWidget::item, QTreeWidget::item:hover, QTreeWidget::item:selected { background: transparent; border: 0; }
 QTreeWidget::branch, QTreeWidget::branch:selected, QTreeWidget::branch:hover { background: transparent; }
 QToolButton, QPushButton { background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 5px 8px; }
 QToolButton:hover, QPushButton:hover { background: @hov; }
@@ -215,6 +241,9 @@ QMenu::item:selected { background: @hov; }
 QMenu::item:disabled { color: @mute; }
 QMenu::separator { height: 1px; background: @line; margin: 4px 8px; }
 QLineEdit, QSpinBox, QComboBox { background: @bg; border: 1px solid @line; border-radius: 6px; padding: 5px 8px; selection-background-color: @acc; selection-color: @onacc; }
+QComboBox::drop-down { border: 0; width: 18px; }
+QComboBox::down-arrow { image: url(:/icons/arrow-@tone.svg); width: 10px; height: 10px; }
+QAbstractScrollArea::corner { background: transparent; border: 0; }
 QComboBox QAbstractItemView { background: @pane2; border: 1px solid @line; selection-background-color: @selb; selection-color: @ink; }
 QListWidget { background: @pane; border: 1px solid @line; border-radius: 8px; outline: 0; }
 QListWidget::item { border-radius: 6px; padding: 5px; }
@@ -244,24 +273,43 @@ QCheckBox::indicator:checked { background: @acc; border-color: @acc; image: url(
     if (const Skin *k = skin()) {
         s += QStringLiteral(R"(
 #topBar, #ribbon, #rail, #bags, #books, #sections, #grip, #ribbon QScrollArea, #ribbon QScrollArea > QWidget > QWidget { background: transparent; border: 0; }
-QSplitter::handle, QAbstractScrollArea::corner { background: transparent; border: 0; }
+QSplitter::handle { background: transparent; border: 0; }
 #ribbon QComboBox { background: @bg; }
-#paneHead { padding: 9px 12px; color: @head; }
+#paneHead { color: @head; }
 #bookName { color: @head; }
 #ribbonTabs::tab { padding: 11px 20px; border: 0; }
 #ribbonTabs::tab:selected { border: 0; }
 QToolButton:checked, QPushButton:checked { background: @selb; border-color: @acc; }
-#adder, #adder[main="true"] { background: @veil; color: @acc; border: 1px solid @thin; border-radius: 8px; min-height: 26px; }
-#adder:hover, #adder[main="true"]:hover { background: @selb; border-color: @acc; }
-QTreeWidget::item { min-height: 36px; }
-QTreeWidget::item:selected, QTreeWidget::item:selected:hover { background: transparent; border-left: 3px solid transparent; }
+#adder { background: @veil; color: @acc; border: 1px solid @thin; }
+#adder:hover { background: @selb; border-color: @acc; }
 )");
-        if (!k->boxed) s += "#rail, #grip { border-right: 1px solid @line; }\n";
+        if (!k->boxed && !k->paper) s += "#rail { border-right: 1px solid @line; }\n";
+        if (k->paper) s += QStringLiteral(R"(
+#adder { background: transparent; color: @ink; border: 1.4px solid @frame; border-radius: 11px; font-family: @book; font-size: 15px; font-weight: @heavy; }
+#adder:hover { background: @over; border-color: @frame; }
+#paneHead { font-family: @book; font-size: 21px; font-weight: 400; }
+#bookName { font-family: @book; }
+#topBar QToolButton, #ribbon QToolButton, #rail QToolButton, #dots { color: @bar; }
+#topBar QToolButton:hover, #ribbon QToolButton:hover, #rail QToolButton:hover, #dots:hover { background: @lit; }
+#topBar QToolButton:checked, #ribbon QToolButton:checked, #rail QToolButton:checked { background: @lit; border-color: @barline; }
+#topBar QToolButton:disabled, #ribbon QToolButton:disabled { color: @dim; }
+#ribbon QLabel { color: @bar; }
+#ribbon QComboBox { background: @lit; color: @bar; border: 1px solid @barline; }
+#ribbon QComboBox::down-arrow { image: url(:/icons/arrow-light.svg); }
+QComboBox QAbstractItemView { color: @ink; }
+)");
         auto see = [](QColor c, int alpha) { return QString("rgba(%1,%2,%3,%4)").arg(c.red()).arg(c.green()).arg(c.blue()).arg(alpha); };
         s.replace("@head", h(k->headInk.value_or(x.ink)));
         s.replace("@veil", see(c(x.bg), 115));
         s.replace("@thin", see(accent(), 153));
+        if (k->paper) {
+            s.replace("@frame", h(k->button)).replace("@barline", see(c(k->bandLine), 120)).replace("@bar", h(k->bandInk));
+            s.replace("@lit", see(c(k->bandInk), 34)).replace("@dim", h(k->bandMute)).replace("@over", see(c(k->button), 46));
+            s.replace("@heavy", x.dark ? "400" : "600");
+            s.replace("@book", '"' + bookLetters().join("\", \"") + '"');
+        }
     }
+    s.replace("@tone", x.dark ? "light" : "dark");
     const QList<QPair<QString, QString>> map{
         {"@onacc", onAccent().name()}, {"@acc", accent().name()}, {"@bg", h(x.bg)}, {"@pane2", h(x.pane2)},
         {"@pane", h(x.pane)}, {"@rib", h(x.rib)}, {"@line", h(x.line)}, {"@ink", h(x.ink)},
@@ -318,6 +366,8 @@ static QString iconBody(const QString &name) {
         {"templates", "<rect x='3' y='3' width='8' height='8' rx='1.500'/><circle cx='17' cy='7' r='4'/><path d='m7 13 4 8H3zM14 14h7v7h-7z'/>"},
         {"date", "<rect x='3' y='5' width='18' height='16' rx='2'/><path d='M3 10h18M8 3v4M16 3v4'/>"},
         {"page", "<path d='M6 3h9l4 4v14H6zM12.500 11v6M9.500 14h6'/>"},
+        {"layers", "<path d='M12 3.200 21 7.600 12 12 3 7.600zM5.300 11 3 12.100l9 4.400 9-4.400-2.300-1.100M5.300 15.500 3 16.600 12 21l9-4.400-2.300-1.100'/>"},
+        {"sheet", "<path d='M6 3h8.500L19 7.500V21H6zM14 3v5h5M9 12.500h7M9 16.500h7'/>"},
         {"section", "<path d='M4 4h11l5 5v11H4zM12 10v6M9 13h6'/>"},
         {"type", "<path d='M5 7V4h14v3M12 4v16M9 20h6'/>"},
         {"lasso", "<path d='M12 4c5 0 9 2.500 9 6s-4 6-9 6-9-2.500-9-6 4-6 9-6z' stroke-dasharray='3 2.500'/><path d='M7 15c-2 1-2 4 1 5'/>"},

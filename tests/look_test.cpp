@@ -1,5 +1,5 @@
 // Every look of the window: the plain ones, and the ones with pictures.
-// Uses a throwaway data folder and settings.  look_test [folder-for-screenshots]
+// Uses a throwaway data folder and settings.  look_test [folder-for-screenshots [looks to take, and nothing else...]]
 #include "canvas/paint.h"
 #include "canvas/pageview.h"
 #include "core/library.h"
@@ -22,6 +22,9 @@
 #include <QToolButton>
 #include <algorithm>
 #include <QJsonArray>
+#include <QLabel>
+#include <QTreeWidgetItemIterator>
+#include <QTimer>
 #include <QStandardPaths>
 #include <QTabBar>
 #include <QTemporaryDir>
@@ -74,6 +77,22 @@ int main(int argc, char **argv) {
     if (!lib.open(tmp.filePath("data"))) return 1;
     const QString bag = lib.addItem("bag", {}, "University"), book = lib.addItem("book", bag, "Spacebound");
     lib.addItem("book", bag, "Circuits");
+    // a shelf with all kinds of rows
+    const QString full = lib.addItem("bag", {}, "Languages and reading club");
+    for (const auto &[name, colour] : {std::pair{"Tech notes", "#e8c547"}, {"Math skills", "#e5534b"}, {"Games", "#2fb5b5"}})
+        lib.setField(lib.addItem("bag", {}, name), "color", colour);
+    lib.setField(full, "color", "#9aa0a8");
+    const QString empty = lib.addItem("group", full, "0 - Scribbles"), shut = lib.addItem("group", full, "1 - First year");
+    const QString open = lib.addItem("group", full, "2 - Second year, both terms"), after = lib.addItem("group", full, "3 - Third year");
+    lib.addItem("book", shut, "Old book");
+    lib.addItem("book", after, "Later book");
+    for (const auto &[id, colour] : {std::pair{empty, "#2fb5b5"}, {shut, "#4f8ff7"}, {open, "#3fbf7f"}, {after, "#f08c3a"}}) lib.setField(id, "color", colour);
+    QStringList inside;
+    for (const auto &[name, colour] : {std::pair{"Grammar", "#4f8ff7"}, {"A book with quite a long name", "#e8c547"}, {"قواعد اللغة", "#2fb5b5"}, {"Essays", "#3fbf7f"}, {"Poems", "#e46fb4"}})
+        lib.setField((inside << lib.addItem("book", open, name)).last(), "color", colour);
+    const QString chapter = lib.addItem("section", inside[3], "Section 1"), essay = lib.addItem("page", chapter, "Untitled page");
+    lib.setField(chapter, "color", "#e5534b");
+    lib.saveLocal(sn::Kind::Doc, {{"id", essay}, {"paper", sn::defaultPaper()}, {"strokes", QJsonArray()}, {"images", QJsonArray()}, {"pdfs", QJsonArray()}, {"blocks", QJsonArray()}});
     const QString section = lib.addItem("section", book, "أساسيات اللعبة"), other = lib.addItem("section", book, "Week 2");
     const QString page = lib.addItem("page", section, "شرح الأجهزة");
     lib.addItem("page", section, "First page");
@@ -85,9 +104,14 @@ int main(int argc, char **argv) {
     sn::SyncServer server(&lib);
     sn::MainWindow w(&lib, &server);
     w.resize(1360, 860);
+    // pictures with the system's own letters, without a window in anyone's way
+    if (app.arguments().size() > 2) w.setAttribute(Qt::WA_DontShowOnScreen);
     w.show();
     (void)QTest::qWaitForWindowExposed(&w);
-    emit w.findChild<sn::Panes *>()->openPage(page);
+    auto *panes = w.findChild<sn::Panes *>();
+    th.prefs().setValue("closed/" + shut, true);
+    th.prefs().setValue("closed/" + after, true);
+    emit panes->openPage(page);
     auto *view = w.findChild<sn::PageView *>();
     auto *tabs = w.findChild<QTabBar *>();
     auto shot = [&](const QString &name) {
@@ -97,6 +121,18 @@ int main(int argc, char **argv) {
         w.grab().save(shots + "/" + name + ".png");
     };
     check(view && tabs, "the window is there");
+    if (const QStringList only = app.arguments().mid(2); !only.isEmpty()) {
+        w.resize(1536, 792);
+        for (const QString &id : only) {
+            th.setMode(id);
+            emit panes->openPage(essay);
+            QTest::qWait(250);
+            shot(id + "-shelf");
+            emit panes->openPage(page);
+            shot(id + "-page");
+        }
+        return 0;
+    }
 
     for (const sn::Palette &p : sn::palettes()) {
         th.setMode(p.id);
@@ -106,12 +142,139 @@ int main(int argc, char **argv) {
         shot(QString(p.id) + "-home");
     }
 
+    // ---- the columns: their sizes, the cards of the groups, the buttons under the lists
+    {
+        auto box = [&](const char *name) { return panes->findChild<QWidget *>(name); };
+        const QList<sn::Tree *> lists = panes->findChildren<sn::Tree *>();
+        sn::Tree *bags = lists[0], *books = lists[1], *pages = lists[2];
+        check(box("bags")->width() == 228 && box("books")->width() == 262 && box("sections")->width() == 276, "the columns start as wide as in the design");
+        check(w.windowTitle() == "SHIORI" && box("bags")->findChild<QLabel *>("paneHead")->text() == "SHIORI", "the program is called SHIORI");
+        for (const char *look : {"dark", "space", "sakura", "washi", "moonlit", "ame"}) {
+            th.setMode(look);
+            emit panes->openPage(essay);
+            QTest::qWait(60);
+            auto item = [&](sn::Tree *t, const QString &id) {
+                for (QTreeWidgetItemIterator i(t); *i; ++i)
+                    if (t->idOf(*i) == id) return *i;
+                return static_cast<QTreeWidgetItem *>(nullptr);
+            };
+            bool under = true;
+            for (const QWidget *b : panes->findChildren<QWidget *>("adder")) {
+                const QWidget *column = b->parentWidget();
+                const auto *list = column->findChild<sn::Tree *>();
+                const int top = b->mapTo(column, QPoint(0, 0)).y();
+                under = under && top >= list->mapTo(column, QPoint(0, list->height())).y() && top + b->height() <= column->height();
+                for (const QWidget *x : column->findChildren<QWidget *>())
+                    if (dynamic_cast<const sn::SkinFoot *>(x) && x->isVisible()) under = under && top >= x->mapTo(column, QPoint(0, x->height())).y();
+            }
+            check(under, QString(look) + ": the buttons stand under the lists and the drawings");
+            check(bags->visualItemRect(item(bags, full)).height() > bags->visualItemRect(item(bags, bag)).height(), QString(look) + ": a long name of a bag takes two lines");
+            check(pages->verticalScrollBar()->maximum() == 0, QString(look) + ": two rows need no scroll bar");
+            // the sides of an open group's card go down to its last book, and close there
+            const QRect head = books->visualItemRect(item(books, open)), last = books->visualItemRect(item(books, inside.last()));
+            const QImage img = books->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+            const double k = img.width() / double(books->viewport()->width());
+            auto differs = [&](int x, int y) { // from what is beside it
+                const QColor a = img.pixelColor(int((x + 0.5) * k), int((y + 0.5) * k)), b = img.pixelColor(int((x - 4) * k), int((y + 0.5) * k));
+                return std::abs(a.red() - b.red()) + std::abs(a.green() - b.green()) + std::abs(a.blue() - b.blue()) > 12;
+            };
+            check(differs(12, head.bottom() + 20) && differs(12, last.top() + 10) && !differs(12, last.bottom() - 1), QString(look) + ": an open group is one card around its books");
+            check(last.height() > books->visualItemRect(item(books, inside.first())).height(), QString(look) + ": which ends under the last one");
+        }
+        // a bag in the colour of the open row can still be seen in it
+        for (const char *look : {"sakura", "washi", "moonlit", "ame", "dark"}) {
+            th.setMode(look);
+            emit panes->openPage(page);
+            QTest::qWait(60);
+            QRect at;
+            for (QTreeWidgetItemIterator i(bags); *i; ++i)
+                if (bags->idOf(*i) == bag) at = bags->visualItemRect(*i);
+            const QImage img = bags->viewport()->grab().toImage().convertToFormat(QImage::Format_RGB32);
+            const double k = img.width() / double(bags->viewport()->width());
+            const QColor fill = img.pixelColor(int(68 * k), int(at.center().y() * k));
+            int seen = 0, all = 0;
+            for (int y = at.center().y() - 14; y < at.center().y() + 14; ++y)
+                for (int x = 28; x < 54; ++x, ++all) {
+                    const QColor c = img.pixelColor(int(x * k), int(y * k));
+                    seen += std::abs(c.red() - fill.red()) + std::abs(c.green() - fill.green()) + std::abs(c.blue() - fill.blue()) > 90;
+                }
+            check(seen * 3 > all, QString(look) + QString(": the open bag's picture can be seen (%1 of %2)").arg(seen).arg(all));
+        }
+        th.setMode("shuttle");
+        emit panes->openPage(page);
+        QTest::qWait(60);
+        {
+            const QWidget *head = box("sections")->findChild<QWidget *>("head");
+            const QImage img = const_cast<QWidget *>(head)->grab().toImage().convertToFormat(QImage::Format_RGB32);
+            const double k = img.width() / double(head->width());
+            int dark = 0;
+            for (int y = 14; y < 36; ++y)
+                for (int x = 14; x < 36; ++x) dark += img.pixelColor(int(x * k), int(y * k)).lightness() < 90;
+            check(dark > 120, QString("shuttle: a white book can be seen on the white head (%1)").arg(dark));
+        }
+        emit panes->openPage(essay);
+        QTest::qWait(60);
+        // the dots of a section open its menu, and do not close it
+        const auto *row = pages->topLevelItem(0);
+        bool shown = false;
+        QTimer::singleShot(250, &w, [&] {
+            if (auto *m = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (const QAction *a : m->actions()) shown = shown || a->text() == "Section summary";
+                m->close();
+            }
+        });
+        QTest::mouseClick(pages->viewport(), Qt::LeftButton, {}, pages->dotsRect(row).center());
+        QTest::qWait(450);
+        check(shown && pages->topLevelItem(0)->isExpanded(), "the dots of a section open its menu");
+        // new group: one press away, in the menu over the books
+        bool group = false;
+        QTimer::singleShot(250, &w, [&] {
+            if (auto *m = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (const QAction *a : m->actions()) group = group || a->text() == "New book group";
+                m->close();
+            }
+        });
+        for (QToolButton *b : box("books")->findChildren<QToolButton *>("dots")) b->click();
+        check(group, "the dots over the books can make a group");
+    }
+
+    // ---- the drawing in the page's corner stays there
+    for (const char *look : {"sakura", "washi", "moonlit", "ame"}) {
+        th.setMode(look);
+        emit panes->openPage(page);
+        QTest::qWait(30);
+        const QRect corner = view->corner();
+        QRegion drawn;
+        struct Catch : QObject {
+            QRegion *to;
+            bool eventFilter(QObject *, QEvent *e) override { if (e->type() == QEvent::Paint) *to += static_cast<QPaintEvent *>(e)->region(); return false; }
+        } eye;
+        eye.to = &drawn;
+        view->viewport()->installEventFilter(&eye);
+        const double before = view->mapFromScene(0, 0).y();
+        view->verticalScrollBar()->setValue(view->verticalScrollBar()->minimum() + 30);
+        const int moved = int(view->mapFromScene(0, 0).y() - before);
+        QApplication::sendPostedEvents();
+        QApplication::processEvents();
+        view->viewport()->removeEventFilter(&eye);
+        const QRect vp = view->viewport()->rect();
+        const QRegion missed = (QRegion(corner & vp) + (corner.translated(0, moved) & vp)).subtracted(drawn);
+        const QRect m = missed.boundingRect();
+        check(!corner.isEmpty() && moved < 0 && missed.isEmpty(), QString(look) + QString(": scrolling leaves no trace of the corner's drawing (%1,%2 %3x%4 missed)").arg(m.x()).arg(m.y()).arg(m.width()).arg(m.height()));
+        view->verticalScrollBar()->setValue(view->verticalScrollBar()->minimum());
+    }
+    th.setMode("washi");
+    view->setPaper("bg", "#ffffff");
+    check(view->corner().isEmpty(), "a page with a colour of its own stays plain");
+    view->setPaper("bg", QJsonValue());
+    check(!view->corner().isEmpty(), "and has the drawing again without it");
+
     // ---- which looks there are
     QStringList plain, pictured;
     for (const sn::Palette &p : sn::palettes()) (sn::Skin::of(p.id) ? pictured : plain) << p.id;
     check(plain == QStringList{"light", "dark", "black", "sepia", "mist", "forest", "night"}, "the seven plain looks are there");
-    check(pictured == QStringList{"space", "cockpit", "observatory", "circuit", "reactor", "autumn", "wood", "blackhole", "coder", "rain",
-                                  "shuttle", "shuttleDark", "japan", "japanNight"}, "the fourteen with pictures follow, in the iPad's order");
+    check(pictured == QStringList{"sakura", "washi", "moonlit", "ame", "space", "cockpit", "observatory", "circuit", "reactor", "autumn", "wood", "blackhole", "coder", "rain",
+                                  "shuttle", "shuttleDark", "japan", "japanNight"}, "the eighteen with pictures follow: SHIORI's own, then the iPad's");
     for (const QString &id : pictured) {
         const sn::Skin &k = *sn::Skin::of(id);
         QStringList names{k.cardPicture()};
@@ -119,6 +282,7 @@ int main(int argc, char **argv) {
             if (k.top) names << k.picture("Top");
             if (k.banner) names << k.picture("Banner");
             if (k.foot) names << k.picture("Foot");
+            if (k.paper) names << k.picture("Scene") << k.picture("Corner") << k.picture("Grain");
         }
         for (const QString &n : names)
             if (sn::skin::pictureSize(n).isEmpty()) check(false, id + ": its picture " + n + " is in the program");
@@ -164,7 +328,7 @@ int main(int argc, char **argv) {
     check(brightest(QRect(view->mapFromScene(90, 150), QSize(380, 90))) > 200, "Japan: words are light on its dark page");
 
     // ---- the frame leaves the page alone
-    for (const char *id : {"space", "shuttle", "blackhole", "japan"}) {
+    for (const char *id : {"space", "shuttle", "blackhole", "japan", "sakura", "ame"}) {
         th.setMode(id);
         QTest::qWait(10);
         const QWidget *vp = view->viewport();
@@ -175,7 +339,7 @@ int main(int argc, char **argv) {
     }
 
     // ---- a small window, and a long name
-    auto *foot = [&] { for (QWidget *x : w.findChildren<QWidget *>()) if (dynamic_cast<sn::SkinFoot *>(x)) return x; return static_cast<QWidget *>(nullptr); }();
+    auto *foot = [&] { for (QWidget *x : w.findChildren<QWidget *>()) if (dynamic_cast<sn::SkinFoot *>(x) && x->parentWidget()->objectName() == "sections") return x; return static_cast<QWidget *>(nullptr); }();
     th.setMode("autumn");
     QTest::qWait(20);
     check(foot && foot->isVisible(), "the scene stands under the pages");
@@ -194,6 +358,30 @@ int main(int argc, char **argv) {
     }
     for (QToolButton *b : w.findChildren<QToolButton *>())
         if (b->toolTip() == "Show or hide the columns") { b->click(); break; }
+    QTest::qWait(30);
+    {
+        const QWidget *last = w.findChild<QWidget *>("sections");
+        const int right = last->mapTo(&w, QPoint(last->width(), 0)).x();
+        check(last->isVisible() && right <= w.width(), QString("a small window shows the three columns whole (%1 of %2)").arg(right).arg(w.width()));
+        w.resize(1360, 700);
+        QTest::qWait(30);
+        check(last->width() == 276, "and they have their own widths again in a large one");
+        w.resize(760, 700);
+        QTest::qWait(30);
+        check(w.width() == 760, QString("the window goes from large to half a screen in one step (%1)").arg(w.width()));
+        w.resize(1360, 700);
+        QTest::qWait(30);
+        emit w.findChild<sn::Panes *>()->openAside(essay);
+        QTest::qWait(50);
+        check(w.width() == 1360, QString("split view does not make the window larger (%1)").arg(w.width()));
+        for (QToolButton *b : w.findChildren<QToolButton *>())
+            if (b->toolTip().startsWith("Close")) { b->click(); break; }
+        QTest::qWait(50);
+        w.resize(760, 700);
+        QTest::qWait(30);
+        for (QToolButton *b : w.findChildren<QToolButton *>())
+            if (!last->isVisible() && b->toolTip() == "Show or hide the columns") { b->click(); break; }
+    }
     shot("autumn-floating");
     th.setMode("wood");
     shot("wood-floating");
@@ -227,7 +415,7 @@ int main(int argc, char **argv) {
     });
     for (QToolButton *b : w.findChildren<QToolButton *>())
         if (b->toolTip() == "Theme") { b->click(); break; }
-    check(cards == 14 && th.mode() == "shuttle", "Theme › With pictures has the fourteen, and a click puts one on");
+    check(cards == 18 && th.mode() == "shuttle", "Theme › With pictures has the eighteen, and a click puts one on");
     if (!shots.isEmpty()) {
         QTimer::singleShot(200, &w, [&] {
             if (auto *d = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
@@ -254,7 +442,7 @@ int main(int argc, char **argv) {
         return pdf.render(0, QSize(600, 848));
     };
     const QImage was = printed("light");
-    check(!was.isNull() && was == printed("space") && was == printed("japan"), "a printed page is the same in every look");
+    check(!was.isNull() && was == printed("space") && was == printed("japan") && was == printed("sakura"), "a printed page is the same in every look");
     view->setPaper("a4", true); // something to save
     view->save();
     lib.flush();
@@ -320,7 +508,7 @@ int main(int argc, char **argv) {
         check(writing <= 10, QString("%1: a pen stroke draws nothing but the page (one widget %2 times, all of them %3)").arg(look).arg(writing).arg(all));
         check(share < 0.5, QString("%1: scrolling moves the page instead of drawing it again (%2 of it drawn)").arg(look).arg(share, 0, 'f', 2));
     };
-    for (const char *look : {"dark", "space", "blackhole", "shuttle", "japan"}) speed(look);
+    for (const char *look : {"dark", "space", "blackhole", "shuttle", "japan", "sakura", "washi"}) speed(look);
 
     QTextStream(stdout) << (failed ? QString("%1 FAILED").arg(failed) : QString("all passed")) << Qt::endl;
     return failed ? 1 : 0;

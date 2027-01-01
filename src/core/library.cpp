@@ -868,7 +868,7 @@ bool Library::exportBackup(const QString &path, QString *error) const {
 bool Library::importBackup(const QString &path, int *restored, QString *error, const std::function<void(int)> &progress) {
     BackupFile b;
     if (!b.open(path)) {
-        if (error) *error = QStringLiteral("This is not a Shadow Note backup, or it is not complete. Nothing was changed.");
+        if (error) *error = QStringLiteral("This is not a SHIORI backup, or it is not complete. Nothing was changed.");
         return false;
     }
     int n = 0;

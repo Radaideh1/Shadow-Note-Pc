@@ -1,4 +1,4 @@
-// Shadow Note for PC: the notes, and the sync server for the other devices.
+// SHIORI for PC (Shadow Note until 2026): the notes, and the sync server for the other devices.
 #include "core/library.h"
 #include "sync/syncserver.h"
 #include "ui/mainwindow.h"
@@ -20,12 +20,12 @@
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
     QApplication::setApplicationName("ShadowNote");
-    QApplication::setApplicationDisplayName("Shadow Note");
+    QApplication::setApplicationDisplayName("SHIORI"); // what people see; the names above and below stay, settings and notes are found by them
     QApplication::setOrganizationName("ShadowNote");
     QApplication::setQuitOnLastWindowClosed(false);
     QApplication::setStyle("Fusion");
 
-    // Shadow Note [--tray] [--data <folder>] [file.pdf | file.one]
+    // ShadowNote [--tray] [--data <folder>] [file.pdf | file.one]
     QStringList args = app.arguments().mid(1);
     const bool inTray = args.removeAll("--tray") > 0;
     QString dataArg;
@@ -62,13 +62,13 @@ int main(int argc, char **argv) {
 
     // the folder is taken before anything in it is read or written
     if (!QDir().mkpath(dir)) {
-        QMessageBox::critical(nullptr, "Shadow Note", "Cannot create the data folder:\n" + dir);
+        QMessageBox::critical(nullptr, "SHIORI", "Cannot create the data folder:\n" + dir);
         return 1;
     }
     QLockFile lock(QDir(dir).absoluteFilePath(".lock")); // declared before the library: let go after it
     lock.setStaleLockTime(0);
     if (!lock.tryLock(100)) {
-        QMessageBox::critical(nullptr, "Shadow Note", "Another program is already using this data folder:\n" + dir);
+        QMessageBox::critical(nullptr, "SHIORI", "Another program is already using this data folder:\n" + dir);
         return 1;
     }
     // heard from now on; a second start made while this one is loading waits its turn
@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
     lib.setDevice(device);
     QString error;
     if (!lib.open(dir, &error)) {
-        QMessageBox::critical(nullptr, "Shadow Note", error);
+        QMessageBox::critical(nullptr, "SHIORI", error);
         return 1;
     }
 

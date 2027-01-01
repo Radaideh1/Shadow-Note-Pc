@@ -32,6 +32,19 @@ struct Skin {
     std::optional<QRgb> head, headInk;   // headers that differ from the lists
     std::optional<QRgb> tab, tabInk;     // the open tab, when it is not the accent
 
+    // The looks drawn on paper (Sakura, Washi, Moonlit shore, Rainy street): a dark strip on top, names in a book's
+    // letters, a drawing under the bags, a scene under the pages and a drawing in the corner of the page.
+    bool paper = false;
+    QRgb band = 0, bandInk = 0, bandMute = 0, bandLine = 0; // the strip: top bar, ribbon, names of the columns; the line under it
+    QRgb side = 0, sideInk = 0, sideMute = 0;               // the pages column
+    QRgb chosen = 0, chosenEdge = 0, chosenInk = 0;         // the row that is open
+    QRgb button = 0, plus = 0;                              // the buttons under the lists: frame, and their sign
+    bool rainy = false;                                     // the drawing under the bags is as wide as the column
+    QRgb wash = 0;                                          // the page's colour at its top, going over into its own (0: none)
+    /// Colours of the open row: its own, or made from an accent someone chose.
+    struct Row { QColor fill, edge, ink; };
+    Row chosenRow() const;
+
     static const Skin *of(const QString &id);
     /// The room between the wall's edge and a part.
     int gap() const { return boxed ? 5 : 0; }
@@ -50,6 +63,14 @@ namespace skin {
 QSize pictureSize(const QString &name);
 /// A picture that fills `r`, keeping its proportions.
 void cover(QPainter &g, const QRect &r, const QString &name, Qt::Alignment anchor = Qt::AlignCenter);
+/// A drawing in its own proportions, `size` large.
+QPixmap drawing(const QString &name, const QSize &size, double dpr);
+/// The paper's own texture over `r`, which hangs together with what is drawn from `origin`.
+void grain(QPainter &g, const QRect &r, const QPoint &origin);
+/// The dark strip on top, as it is behind `w`.
+void band(QPainter &g, const QWidget *w, const QRect &r);
+/// How large the drawing in the page's corner is; nothing in a look without one.
+QSize cornerSize();
 /// The wall as it is behind `w`, inside `r`. One picture of it is kept for the whole window.
 void wall(QPainter &g, const QWidget *w, const QRect &r);
 /// Let go of the kept wall.
@@ -59,11 +80,13 @@ void trim();
 /// A piece of the window that a look with pictures dresses. In a plain look it is an ordinary widget.
 class Part : public QWidget {
 public:
-    enum Kind { Wall, Body, Side, Top, Tools, Head, List, Chip };
+    enum Kind { Wall, Body, Side, Top, Tools, Head, List, Chip, Rail };
     explicit Part(Kind kind, QWidget *parent = nullptr);
     /// Room left around the panel, where the wall shows.
     void setOuter(const QMargins &m) { m_outer = m; update(); }
     void setLean(double lean) { m_lean = lean; }
+    /// List: the one of the pages, which has the scene under it.
+    void setDeep(bool on) { m_deep = on; }
     /// Body: how far from the left the side pictures go.  Side: it lies over the page and needs a back of its own.
     void setSide(int width) { if (width != m_side) { m_side = width; update(); } }
 
@@ -75,6 +98,7 @@ private:
     QMargins m_outer;
     double m_lean = 0;
     int m_side = 0;
+    bool m_deep = false;
 };
 
 /// The strip under the book's name.
@@ -91,15 +115,23 @@ private:
     QString m_title;
 };
 
-/// The scene at the foot of the pages column.
+/// The scene at the foot of the pages column, or the drawing under the bags.
 class SkinFoot : public QWidget {
 public:
-    explicit SkinFoot(QWidget *parent = nullptr);
-    /// `room`: how high the whole column is.
-    void restyle(int width, int room);
+    enum Kind { Pages, Bags };
+    explicit SkinFoot(Kind kind, QWidget *parent = nullptr);
+    /// `room`: how high the whole column is.  `free`: how much of it the rows leave.
+    void restyle(int width, int room, int free);
+    // it gives way: a picture never makes the window taller
+    QSize sizeHint() const override { return {10, m_high}; }
+    QSize minimumSizeHint() const override { return {0, 0}; }
 
 protected:
     void paintEvent(QPaintEvent *e) override;
+
+private:
+    Kind m_kind;
+    int m_high = 0;
 };
 
 /// The name of the open book: in a look with pictures it gets shorter instead of pushing the tabs away.

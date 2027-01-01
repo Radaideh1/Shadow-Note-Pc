@@ -717,7 +717,7 @@ void PageView::rebuild() {
             QFont f(qApp->font().family());
             f.setPixelSize(16);
             auto *t = m_scene.addText("This page is not empty: its file could not be read, so it is locked and nothing is saved over it.\n"
-                                      "Quit Shadow Note from the tray and open it again. If the file is damaged, the page is then taken "
+                                      "Quit SHIORI from the tray and open it again. If the file is damaged, the page is then taken "
                                       "from the last daily backup.", f);
             t->setTextWidth(420);
             t->setDefaultTextColor(inkColor());
@@ -2393,6 +2393,11 @@ void PageView::resizeEvent(QResizeEvent *e) {
 void PageView::scrollContentsBy(int dx, int dy) {
     // the floating widgets are children of the viewport: they must not scroll with the page
     QGraphicsView::scrollContentsBy(dx, dy);
+    // the drawing in the corner stays where it is: put back there, and taken away where it was moved to
+    if (const QRect at = corner(); !at.isEmpty()) {
+        viewport()->update(at);
+        viewport()->update(at.translated(dx, dy));
+    }
     if (m_card) m_card->move(viewport()->width() - m_card->width() - 16, 14);
     if (m_pages) m_pages->setGeometry(viewport()->width() - 196, 8, 188, viewport()->height() - 60);
     updateBars();
@@ -2409,8 +2414,21 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     if (area.isEmpty()) return;
     if (m_pdfPage) return;
     g->fillRect(area, paperColor());
+    const bool dressed = th.skin() && th.skin()->paper;
+    if (dressed) {
+        g->save();
+        g->resetTransform();
+        paintPaper(g, viewportTransform().mapRect(area).intersected(QRectF(viewport()->rect())));
+        g->restore();
+    }
     g->setRenderHint(QPainter::Antialiasing, false);
     paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor(), headArea());
+    if (dressed) {
+        g->save();
+        g->resetTransform();
+        paintCorner(g);
+        g->restore();
+    }
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
         const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));
@@ -2429,6 +2447,42 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
                             Qt::AlignRight | Qt::AlignBottom, QString::number(sheetNumber(c, r, columns)));
     }
     g->setRenderHint(QPainter::Antialiasing, true);
+}
+
+void PageView::paintPaper(QPainter *g, const QRectF &r) const {
+    const Skin *k = Theme::get().skin();
+    if (!k || !k->paper || m_id.isEmpty() || m_pdfPage || !m_paper.value("bg").toString().isEmpty() || r.isEmpty()) return;
+    const QPointF top = viewportTransform().map(QPointF(0, 0));
+    if (k->wash) {
+        QColor from = QColor::fromRgb(k->wash), to = from;
+        to.setAlpha(0);
+        QLinearGradient down(0, top.y(), 0, top.y() + 900 * zoom());
+        down.setColorAt(0, from);
+        down.setColorAt(1, to);
+        g->fillRect(r.intersected(QRectF(r.left(), top.y() - 100, r.width(), 900 * zoom() + 100)), down);
+    }
+    skin::grain(*g, r.toAlignedRect(), top.toPoint());
+}
+
+QRect PageView::corner() const {
+    if (m_id.isEmpty() || m_pdfPage || !m_paper.value("bg").toString().isEmpty()) return {};
+    const QSize size = skin::cornerSize();
+    // a small page is for writing
+    if (size.isEmpty() || viewport()->width() < size.width() * 4 / 3 || viewport()->height() < size.height() * 5 / 2) return {};
+    return QRect(QPoint(viewport()->width(), viewport()->height()) + m_beyond - QPoint(size.width(), size.height()), size);
+}
+
+void PageView::paintCorner(QPainter *g) const {
+    const QRect at = corner();
+    if (at.isEmpty()) return;
+    g->setRenderHint(QPainter::SmoothPixmapTransform);
+    g->drawPixmap(at.topLeft(), skin::drawing(Theme::get().skin()->picture("Corner"), at.size(), viewport()->devicePixelRatioF()));
+}
+
+void PageView::setBeyond(const QPoint &p) {
+    if (p == m_beyond) return;
+    m_beyond = p;
+    viewport()->update();
 }
 
 void PageView::paintBeyond(QPainter *g, const QRectF &r) const {

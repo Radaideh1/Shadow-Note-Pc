@@ -1,4 +1,4 @@
-# Build Shadow Note on Windows:  .\build.ps1            (add -Deploy to make a folder that runs anywhere)
+# Build SHIORI on Windows:  .\build.ps1            (add -Deploy to make a folder that runs anywhere)
 param([string]$Qt = "C:\Qt\6.8.3\msvc2022_64", [string]$Qpdf = "C:\qpdf\qpdf-12.4.4-msvc64", [switch]$Deploy, [switch]$CoreOnly)
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot

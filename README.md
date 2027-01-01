@@ -1,8 +1,10 @@
-# Shadow Note for PC
+# SHIORI for PC
 
-Shadow Note is a notebook app for handwriting, typed text, PDFs and pictures, in the style of OneNote.
+SHIORI is a notebook app for handwriting, typed text, PDFs and pictures, in the style of OneNote.
 This repository is the **Windows and Linux** version. It is also the **sync server**: your PC keeps the notes,
-and your iPad connects to it. There is no Shadow Note account and no company cloud.
+and your iPad connects to it. There is no SHIORI account and no company cloud.
+
+> The app was called **Shadow Note** before. The program file is still `ShadowNote.exe`, and your notes stay in the same folder.
 
 **Two apps, two repositories**
 
@@ -26,12 +28,12 @@ You can use the PC app alone. The iPad is optional.
 - **PDFs:** open one, write on it, then print it or save it as a new PDF.
 - **OneNote import:** open `.one` files with their ink, text, tables and pictures.
 - **Paper:** ruled, grid or dotted, in several colours, with optional A4 guides.
-- **21 themes**, 14 of them with pictures.
+- **25 themes**, 18 of them with pictures.
 - **Also:** split view, search in all books (`Ctrl+F`), full screen (`F11`), a recycle bin, older versions of a page and daily backups.
 
 ## Install on Windows
 
-**[Download Shadow Note for Windows](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-windows.zip)**
+**[Download SHIORI for Windows](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-windows.zip)**
 (ZIP file, about 33 MB, for 64-bit Windows 10 or 11)
 
 You do not need a GitHub account, Visual Studio, Qt or any other developer tool.
@@ -51,7 +53,7 @@ The app is now ready to use. To sync an iPad, continue with [Connect your iPad](
 
 ## Install on Linux
 
-**[Download Shadow Note for Linux](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-x86_64.AppImage)**
+**[Download SHIORI for Linux](https://github.com/Radaideh1/Shadow-Note-Pc/releases/latest/download/ShadowNote-x86_64.AppImage)**
 (AppImage, about 42 MB, 64-bit)
 
 Run these commands in the folder where you downloaded it:
@@ -70,9 +72,9 @@ Then connect it to your PC with the steps below.
 
 ### Step 1: Check the server on your PC
 
-There is nothing extra to install or start. **The server runs whenever Shadow Note is open.**
+There is nothing extra to install or start. **The server runs whenever SHIORI is open.**
 
-1. In Shadow Note on the PC, click the **cloud** button at the top. This opens **Settings › Sync server**.
+1. In SHIORI on the PC, click the **cloud** button at the top. This opens **Settings › Sync server**.
 2. Check that it says **Running on port 8787**.
 3. Note the **pairing code**, the large number in the form `123456-654321`. Each PC has its own code. Keep it private, because
    anyone who has it and can reach your PC can read your notes.
@@ -106,13 +108,13 @@ You only do this once. To see the address again, run `tailscale serve status`.
 1. Connect the PC and the iPad to the same Wi-Fi.
 2. In **Settings › Sync server** on the PC, find **On this network**. It shows an address like `ws://192.168.1.20:8787`.
    If there are several, use the one that belongs to your Wi-Fi. It often starts with `192.168.`
-3. If Windows Firewall asks about Shadow Note, allow it on **Private networks**.
+3. If Windows Firewall asks about SHIORI, allow it on **Private networks**.
 
 This address does not work away from home, and your router may change it later. If it does not connect, use Option A.
 
 ### Step 3: Enter them on the iPad
 
-1. Open Shadow Note on the iPad and open **Settings** (the gear).
+1. Open the iPad app and open **Settings** (the gear).
 2. Under **Your server**, fill in the two fields:
 
    | Field | What to type |
@@ -138,11 +140,11 @@ From now on, syncing is automatic. If the PC is off, keep writing: the iPad save
 | *Port 8787 is busy* | Another program uses that port. Close it, then press **Apply** in **Settings › Sync server**. You can also choose another port, and use that number in the address and in the Tailscale command. |
 | `tailscale` is not recognised | Install Tailscale, then close PowerShell and open it again. |
 | *Wrong pairing code* on the iPad | Type the code again with the dash. If you pressed **Make a new code** on the PC, every device needs the new one. |
-| *Server not reachable* on the iPad | Check that the PC is on and awake, and that Shadow Note is running. For Tailscale, check that it is connected on both devices. For Wi-Fi, check that both are on the same network and that the firewall allows Shadow Note. |
+| *Server not reachable* on the iPad | Check that the PC is on and awake, and that SHIORI is running. For Tailscale, check that it is connected on both devices. For Wi-Fi, check that both are on the same network and that the firewall allows SHIORI. |
 
 **To find where the problem is,** open the address in Safari on the iPad. For a Wi-Fi address, type `http://` instead of `ws://`.
 
-- If you see **"Shadow Note sync server is running"**, the connection is fine. Check the address and the code in the iPad app.
+- If you see **"SHIORI sync server is running"**, the connection is fine. Check the address and the code in the iPad app.
 - If the page does not open, the iPad cannot reach the PC. Check Tailscale, the Wi-Fi or the firewall.
 
 ## Your notes and backups
@@ -159,7 +161,7 @@ From now on, syncing is automatic. If the PC is off, keep writing: the iPad save
 
 ## Update to a newer version
 
-1. Right-click the Shadow Note icon in the tray and choose **Quit (stops syncing)**.
+1. Right-click the SHIORI icon in the tray and choose **Quit (stops syncing)**.
 2. Download the newest version with the link in [Install on Windows](#install-on-windows). Every version is on the
    [Releases page](https://github.com/Radaideh1/Shadow-Note-Pc/releases).
 3. Extract it over the old program folder and replace the files.
@@ -209,7 +211,7 @@ node tests\sync_test.mjs build\Release\snserve.exe
 
 1. Stop `shadow-sync.js` and make a copy of its `shadow-data` folder.
 2. In **Settings › Storage › Use another folder…**, choose `server/shadow-data`.
-3. Quit Shadow Note from the tray and open it again. The notes and the pairing code stay the same.
+3. Quit SHIORI from the tray and open it again. The notes and the pairing code stay the same.
 
 ## Fonts
 

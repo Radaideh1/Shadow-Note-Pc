@@ -1,6 +1,7 @@
 // Looks (the same as the iPad: seven plain ones, and those with pictures, see skin.h), accent colour, icons and user preferences.
 #pragma once
 #include <QColor>
+#include <QFont>
 #include <QIcon>
 #include <QJsonObject>
 #include <QObject>
@@ -39,6 +40,10 @@ public:
     /// Each look with pictures keeps an accent of its own; the plain ones share one.
     QColor accent(const QString &look) const;
     QColor onAccent() const;
+    /// The colour of the icons on the bars: the strip on top can be dark over light columns.
+    QColor barInk() const;
+    /// The letters of the names in the columns.
+    QFont names(int pixels, int weight) const;
     QString mode() const;
     void setMode(const QString &id);
     void setAccent(const QString &hex);

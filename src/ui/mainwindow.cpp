@@ -50,7 +50,7 @@ namespace sn {
 void printPage(Library *lib, const PageView &view, QPrinter &printer);
 
 MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(server) {
-    setWindowTitle("Shadow Note");
+    setWindowTitle("SHIORI");
     setWindowIcon(QIcon(":/icons/shadownote.png"));
     resize(1360, 860);
     loadToolState(m_tools);
@@ -70,7 +70,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     auto *body = new QHBoxLayout(m_body);
     body->setContentsMargins(0, 0, 0, 0);
     body->setSpacing(0);
-    auto *rail = m_rail = new QWidget(m_body);
+    auto *rail = m_rail = new Part(Part::Rail, m_body);
     rail->setObjectName("rail");
     rail->setAttribute(Qt::WA_StyledBackground);
     rail->setFixedWidth(44);
@@ -123,6 +123,9 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
 
     connect(m_panes, &Panes::openPage, this, [this](const QString &id) { openPage(id); });
     connect(m_panes, &Panes::openAside, this, &MainWindow::openAside);
+    connect(m_panes, &Panes::widthChanged, this, &MainWindow::layoutPanes);
+    // the columns do not keep the window from going small: there they lie over the page
+    m_panes->setMinimumWidth(1);
     connect(m_panes, &Panes::addPdf, this, &MainWindow::addPdfPage);
     connect(m_panes, &Panes::addOneNote, this, &MainWindow::addOneNote);
     connect(m_panes, &Panes::toast, this, &MainWindow::toast);
@@ -145,7 +148,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
                 else p->close();
             }
         const QString b = m_panes->book();
-        m_bookLabel->setText(b.isEmpty() ? "Shadow Note" : m_lib->item(b).value("title").toString());
+        m_bookLabel->setText(b.isEmpty() ? "SHIORI" : m_lib->item(b).value("title").toString());
     });
     // what arrives from other devices
     connect(lib, &Library::remoteChanged, this, [this](Kind k, const QString &id) {
@@ -171,7 +174,7 @@ MainWindow::MainWindow(Library *lib, SyncServer *server) : m_lib(lib), m_server(
     if (!lib->problems().isEmpty())
         QTimer::singleShot(1500, this, [this] {
             const QString text = "Some files were damaged — see Settings › Storage";
-            if (m_tray && !isVisible()) m_tray->showMessage("Shadow Note", text);
+            if (m_tray && !isVisible()) m_tray->showMessage("SHIORI", text);
             else toast(text);
         });
     connect(&Theme::get(), &Theme::changed, this, &MainWindow::restyle);
@@ -252,7 +255,7 @@ void MainWindow::openPage(const QString &id, const QString &block) {
     m_active = m_main;
     m_panes->reveal(id);
     const QString b = m_panes->book();
-    m_bookLabel->setText(b.isEmpty() ? "Shadow Note" : m_lib->item(b).value("title").toString());
+    m_bookLabel->setText(b.isEmpty() ? "SHIORI" : m_lib->item(b).value("title").toString());
     if (!block.isEmpty()) m_main->scrollToBlock(block);
     syncButtons();
 }
@@ -298,6 +301,7 @@ void MainWindow::openAside(const QString &id) {
         const int w = m_views->width() / 2;
         m_views->setSizes({w, w});
         m_main->setMinimumWidth(280);
+        layoutPanes();
         // the name is a menu to pick another page of this section
         connect(name, &QToolButton::clicked, this, [this, name] {
             QMenu m(this);
@@ -328,6 +332,7 @@ void MainWindow::closeAside() {
     m_sideBox = nullptr;
     m_side = nullptr;
     m_sideFrame = nullptr;
+    layoutPanes();
     syncButtons();
 }
 
@@ -342,7 +347,7 @@ void MainWindow::buildTopBar() {
     m_nameChip = new Part(Part::Chip);
     auto *name = new QHBoxLayout(m_nameChip);
     name->setContentsMargins(0, 0, 0, 0);
-    m_bookLabel = new BookLabel("Shadow Note");
+    m_bookLabel = new BookLabel("SHIORI");
     m_bookLabel->setObjectName("bookName");
     m_bookLabel->setStyleSheet("font-weight:600;font-size:14px;");
     name->addWidget(m_bookLabel);
@@ -817,7 +822,7 @@ void MainWindow::buildRibbon() {
 
 static QIcon penIcon(const Pen &p, bool held) {
     const Theme &th = Theme::get();
-    const QColor c = p.color == "auto" ? th.c(th.p().ink) : QColor(p.color);
+    const QColor c = p.color == "auto" ? th.barInk() : QColor(p.color);
     const QPixmap tip = th.tinted(p.highlighter ? "IconHighlighter" : "IconPen", c, 34);
     QPixmap px(72, 72);
     px.fill(Qt::transparent);
@@ -900,7 +905,8 @@ void MainWindow::resizeEvent(QResizeEvent *e) {
 
 void MainWindow::layoutPanes() {
     if (!m_panes) return;
-    const bool floating = width() < 1000;
+    const int pages = m_side ? 2 : 1;
+    const bool floating = width() < 820 + 280 * pages; // the three columns and a page to write on, or two
     auto *body = static_cast<QHBoxLayout *>(m_body->layout());
     if (floating != m_floating) {
         m_floating = floating;
@@ -919,9 +925,12 @@ void MainWindow::layoutPanes() {
     }
     if (m_floating) {
         body->activate();
-        const int w = std::min(m_panes->sizeHint().width(), m_body->width() - 44);
+        m_panes->fit(width() - 44);
+        const int w = std::min(m_panes->sizeHint().width(), width() - 44);
         m_panes->setGeometry(44, 0, w, m_body->height());
         m_panes->raise();
+    } else {
+        m_panes->fit(width() - 44 - 300 * pages); // the body still has the size it had before
     }
 }
 
@@ -1075,7 +1084,7 @@ void MainWindow::restyle() {
     if (const QPalette p = Theme::get().palette(); p != qApp->palette()) qApp->setPalette(p);
     if (const QString s = Theme::get().styleSheet(); s != qApp->styleSheet()) qApp->setStyleSheet(s);
     dress();
-    for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second));
+    for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second, Theme::get().barInk()));
     for (PageView *p : {m_main, m_side})
         if (p) p->restyle();
     syncButtons();
@@ -1108,7 +1117,7 @@ void MainWindow::updateCloud() {
     QToolButton *b = m_buttons.value("cloud");
     if (!b) return;
     const int n = int(m_server->devices().size());
-    const QColor c = !m_server->isListening() ? QColor("#e5534b") : n ? QColor("#3fbf7f") : QColor();
+    const QColor c = !m_server->isListening() ? QColor("#e5534b") : n ? QColor("#3fbf7f") : Theme::get().barInk();
     b->setIcon(Theme::get().icon("cloud", c));
     b->setText(n ? QString::number(n) : QString());
     b->setToolButtonStyle(n ? Qt::ToolButtonTextBesideIcon : Qt::ToolButtonIconOnly);
@@ -1221,7 +1230,7 @@ void MainWindow::print() {
     QString name = m_lib->item(v->pageId()).value("title").toString();
     static const QRegularExpression bad("[^\\p{L}\\p{N} ._-]");
     name.remove(bad);
-    printer.setDocName(name.trimmed().isEmpty() ? "Shadow Note page" : name.trimmed());
+    printer.setDocName(name.trimmed().isEmpty() ? "SHIORI page" : name.trimmed());
     printer.setPageLayout(QPageLayout(QPageSize(QPageSize::A4),
                                       v->paper().value("orient").toString() == "l" ? QPageLayout::Landscape : QPageLayout::Portrait,
                                       QMarginsF(0, 0, 0, 0)));
@@ -1258,9 +1267,9 @@ void MainWindow::toast(const QString &text) {
 void MainWindow::buildTray() {
     if (!QSystemTrayIcon::isSystemTrayAvailable()) return;
     m_tray = new QSystemTrayIcon(windowIcon(), this);
-    m_tray->setToolTip("Shadow Note — sync server");
+    m_tray->setToolTip("SHIORI — sync server");
     auto *m = new QMenu(this);
-    m->addAction("Open Shadow Note", this, &MainWindow::showFromTray);
+    m->addAction("Open SHIORI", this, &MainWindow::showFromTray);
     m->addSeparator();
     m->addAction("Quit (stops syncing)", this, &MainWindow::quit);
     m_tray->setContextMenu(m);
@@ -1349,7 +1358,7 @@ void MainWindow::closeEvent(QCloseEvent *e) {
         e->ignore();
         if (!m_saidTray) {
             m_saidTray = true;
-            m_tray->showMessage("Shadow Note", "Still syncing in the tray. Right-click the icon to quit.");
+            m_tray->showMessage("SHIORI", "Still syncing in the tray. Right-click the icon to quit.");
         }
         return;
     }

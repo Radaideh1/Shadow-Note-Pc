@@ -397,11 +397,11 @@ void SyncServer::broadcastPending() {
 
 QByteArray SyncServer::statusPage() const {
     return QStringLiteral(
-               "<!doctype html><meta name=viewport content=\"width=device-width\"><title>Shadow Note sync</title>"
+               "<!doctype html><meta name=viewport content=\"width=device-width\"><title>SHIORI sync</title>"
                "<body style=\"font:16px system-ui;background:#0b0b0d;color:#eee;padding:24px\">"
-               "<h2>Shadow Note sync server is running</h2><p>%1 items, %2 pages, %3 files stored.</p>"
+               "<h2>SHIORI sync server is running</h2><p>%1 items, %2 pages, %3 files stored.</p>"
                "<p>%4 device(s) connected.</p><p style=\"color:#999\">Enter this server's address and the pairing "
-               "code in Shadow Note &rarr; Settings &rarr; Sync.</p></body>")
+               "code in the app &rarr; Settings &rarr; Sync.</p></body>")
         .arg(m_lib->ids(Kind::Item).size())
         .arg(m_lib->ids(Kind::Doc).size())
         .arg(m_lib->fileIds().size())

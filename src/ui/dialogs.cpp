@@ -176,7 +176,7 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
     // ---- server
     auto *srv = new QWidget;
     auto *sl = new QVBoxLayout(srv);
-    sl->addWidget(note("This PC is your sync server. Enter the address and the pairing code in Shadow Note on the "
+    sl->addWidget(note("This PC is your sync server. Enter the address and the pairing code in the app on the "
                        "iPad or the web (Settings › Sync)."));
     auto *code = new QLabel(lib->code());
     code->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -260,7 +260,7 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
         const QString dir = QFileDialog::getExistingDirectory(this, "Choose a shadow-data folder");
         if (dir.isEmpty()) return;
         Theme::get().prefs().setValue("data/dir", dir);
-        QMessageBox::information(this, "Data folder", "Close Shadow Note (tray › Quit) and open it again to use:\n" + dir);
+        QMessageBox::information(this, "Data folder", "Close SHIORI (tray › Quit) and open it again to use:\n" + dir);
     });
     row->addStretch();
     tl->addLayout(row);

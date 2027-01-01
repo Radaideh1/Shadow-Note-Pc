@@ -133,4 +133,4 @@ jobs:
           zip -qr ShadowNote-windows.zip ShadowNote
           chmod +x ShadowNote-x86_64.AppImage
           gh release create "$GITHUB_REF_NAME" ShadowNote-windows.zip ShadowNote-x86_64.AppImage \
-            --verify-tag --title "Shadow Note ${GITHUB_REF_NAME#v}" --notes-file docs/RELEASE.md
+            --verify-tag --title "SHIORI ${GITHUB_REF_NAME#v}" --notes-file docs/RELEASE.md

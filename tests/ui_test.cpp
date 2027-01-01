@@ -410,7 +410,7 @@ int main(int argc, char **argv) {
             }
         });
         for (QToolButton *b : panes->findChildren<QToolButton *>())
-            if (b->text() == "+  Book") b->click();
+            if (b->text() == "Book") b->click();
         QTest::qWait(300);
         check(lib.children(group, {"book"}).size() == 2, "+ Book adds into the group being worked in");
         check(!inner.isEmpty() && !lib.item(group).value("collapsed").toBool(), "the group's record is left alone");
@@ -529,7 +529,7 @@ int main(int argc, char **argv) {
         bool shown = false;
         for (int i = 0; i < tree->topLevelItem(0)->childCount(); ++i) {
             auto *item = tree->topLevelItem(0)->child(i);
-            if (tree->idOf(item) == page) shown = !item->icon(0).isNull();
+            if (tree->idOf(item) == page) shown = item->data(0, sn::Tree::kTint).value<QColor>() == QColor("#e46fb4");
         }
         check(shown, "a coloured page shows its colour");
     }

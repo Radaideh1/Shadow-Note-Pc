@@ -1,4 +1,4 @@
-Shadow Note for Windows and Linux. The same app is the sync server for the iPad.
+SHIORI for Windows and Linux (called Shadow Note before). The same app is the sync server for the iPad.
 
 **Download**
 
@@ -11,6 +11,6 @@ Windows may show "Windows protected your PC", because the app is not signed with
 
 [How to install it and connect your iPad](https://github.com/Radaideh1/Shadow-Note-Pc#readme)
 
-Updating: quit Shadow Note from the tray first, then replace the program folder. Your notes are kept somewhere else and stay as they are.
+Updating: quit SHIORI from the tray first, then replace the program folder. Your notes are kept somewhere else and stay as they are.
 
 This app uses [Qt 6](https://www.qt.io/) under the LGPL version 3 and [qpdf](https://github.com/qpdf/qpdf) under the Apache License 2.0.

@@ -74,6 +74,14 @@ public:
     QColor paperColor() const;
     /// The rule lines carried on past the edge of the view, where a frame leaves room for its corners.
     void paintBeyond(QPainter *g, const QRectF &viewportRect) const;
+    /// What the look itself puts on a page without a colour of its own, over `viewportRect`: the shade at its
+    /// top, and the paper's texture.
+    void paintPaper(QPainter *g, const QRectF &viewportRect) const;
+    /// The drawing some looks have in the corner of the page, in the viewport's coordinates; empty without one.
+    QRect corner() const;
+    void paintCorner(QPainter *g) const;
+    /// How far past the viewport the page's corner is.
+    void setBeyond(const QPoint &p);
     PageView(Library *lib, ToolState *tools, QWidget *parent = nullptr);
     ~PageView() override;
 
@@ -176,6 +184,7 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
 
 private:
+    QPoint m_beyond;
     friend class TextBox;
     friend class InkLayer;
     enum class Src { Mouse, Pen, PenEraser, Finger };
