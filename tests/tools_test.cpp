@@ -176,6 +176,27 @@ int main(int argc, char **argv) {
     auto clip = [] { return copied()->text(); };
     auto putText = [](const QString &text) { auto *m = new QMimeData; m->setText(text); give(m); };
 
+    // ---- a part painted anew, at a scaling like 125 %: its edges are whole, or lines are left where things moved
+    {
+        auto paint = [&](const QRect &part) { // on black: what is not painted stays black
+            QImage img(v->viewport()->size() * 1.25, QImage::Format_RGB32);
+            img.setDevicePixelRatio(1.25);
+            img.fill(Qt::black);
+            v->viewport()->render(&img, part.topLeft(), part.isNull() ? QRegion() : QRegion(part), {});
+            return img;
+        };
+        const QImage whole = paint({});
+        int broken = 0;
+        for (int k = 0; k < 8; ++k) {
+            const QImage some = paint({401 + k, 403 + k, 101, 103});
+            // every pixel is either left alone or painted as in the whole: nothing half way
+            for (int y = 0; y < some.height(); ++y)
+                for (int x = 0; x < some.width(); ++x)
+                    broken += some.pixel(x, y) != qRgb(0, 0, 0) && qGray(whole.pixel(x, y)) - qGray(some.pixel(x, y)) > 20;
+        }
+        check(broken == 0, QString("no lines at the edge of what is painted anew (%1 pixels)").arg(broken));
+    }
+
     // ---- the highlighter
     auto pickWords = [&](int from, int to) {
         front();

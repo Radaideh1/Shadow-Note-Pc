@@ -2582,8 +2582,12 @@ void PageView::setSmallWindow(bool on) {
 
 // ---------------------------------------------------------------- painting
 
-void PageView::drawBackground(QPainter *g, const QRectF &rect) {
+void PageView::drawBackground(QPainter *g, const QRectF &exposed) {
     const Theme &th = Theme::get();
+    // At a scaling like 125 % the edge of what is painted anew falls within a pixel: a fill that ends there covers only
+    // part of it, and the dark of the window behind shows as a thin line. The fills reach past it (the clip holds them).
+    const double past = 2 / zoom();
+    const QRectF rect = exposed.adjusted(-past, -past, past, past);
     g->fillRect(rect, th.c(th.p().desk));
     if (m_id.isEmpty() || m_pdfPage) return;
     const QRectF area = rect.intersected(QRectF(QPointF(0, 0), m_board));
