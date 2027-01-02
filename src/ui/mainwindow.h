@@ -77,6 +77,8 @@ private:
     Part *m_nameChip = nullptr, *m_toolsChip = nullptr;
     /// Room and frames for the look in use.
     void dress();
+    void colourBars();
+    void toggleSmallWindow();
     QSplitter *m_views = nullptr;
     PageView *m_main = nullptr, *m_side = nullptr, *m_active = nullptr;
     QWidget *m_sideBox = nullptr, *m_rail = nullptr;

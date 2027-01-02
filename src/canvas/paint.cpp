@@ -475,7 +475,97 @@ QList<QSizeF> PdfStore::pageSizes(const QString &path) {
     return out;
 }
 
+static QList<QRectF> linesOf(const QPdfSelection &s) {
+    QList<QRectF> out;
+    for (const QPolygonF &p : s.bounds())
+        if (const QRectF r = p.boundingRect().normalized(); r.width() > 0.1 && r.height() > 0.1) {
+            // they come letter by letter: what stands beside each other is one line
+            if (!out.isEmpty()) {
+                QRectF &last = out.last();
+                const double both = std::min(last.bottom(), r.bottom()) - std::max(last.top(), r.top());
+                const double gap = std::max(r.left() - last.right(), last.left() - r.right());
+                if (both > 0.4 * std::min(last.height(), r.height()) && gap < std::max(last.height(), r.height())) { last |= r; continue; }
+            }
+            out << r;
+        }
+    return out;
+}
+
+const PdfStore::Words &PdfStore::words(const QString &file, int index) {
+    const QString key = file + '/' + QString::number(index);
+    if (const auto it = m_words.constFind(key); it != m_words.constEnd()) return it.value();
+    static const Words none;
+    Doc *d = open(file);
+    if (!d) return none; // not here yet: it may still arrive
+    if (m_words.size() >= 60) m_words.clear();
+    const QPdfSelection all = d->doc->getAllText(index);
+    return m_words.insert(key, {all.text(), linesOf(all)}).value();
+}
+
+/// The nearest point that is on a line: between two lines or beside one the selection still goes on.
+static QPointF onLine(const QList<QRectF> &lines, QPointF p) {
+    double least = 1e18;
+    QPointF best = p;
+    for (const QRectF &r : lines) {
+        const QPointF q(std::clamp(p.x(), r.left() + 0.2, r.right() - 0.1), std::clamp(p.y(), r.top() + r.height() * 0.3, r.bottom() - r.height() * 0.3));
+        // up and down counts for more, so the line beside the pointer is taken
+        if (const double d = std::hypot((q.x() - p.x()) * 0.3, q.y() - p.y()); d < least) { least = d; best = q; }
+    }
+    return best;
+}
+
+PdfStore::Words PdfStore::wordsBetween(const QString &file, int index, QPointF from, QPointF to, Reach reach) {
+    const Words page = words(file, index);
+    if (page.lines.isEmpty() || reach == Reach::All) return page;
+    Doc *d = open(file);
+    if (!d) return {};
+    const int length = int(page.text.size());
+    if (reach == Reach::Between) {
+        const QPdfSelection s = d->doc->getSelection(index, onLine(page.lines, from), onLine(page.lines, to));
+        if (!s.isValid()) return {};
+        // asked for again by number: the first answer leaves the last letter out of the lines
+        const QPdfSelection all = d->doc->getSelectionAtIndex(index, s.startIndex(), int(s.text().size()));
+        return all.isValid() ? Words{all.text(), linesOf(all)} : Words{s.text(), linesOf(s)};
+    }
+    // from the point to the other end: what lies between it and the far corner says where it is in the words
+    const bool end = reach == Reach::ToEnd;
+    const QRectF far = end ? page.lines.last() : page.lines.first();
+    const QPdfSelection s = d->doc->getSelection(index, end ? onLine(page.lines, from) : far.topLeft() + QPointF(0.2, far.height() / 2),
+                                                 end ? far.bottomRight() - QPointF(0.1, far.height() / 2) : onLine(page.lines, to));
+    if (!s.isValid()) return {};
+    const QPdfSelection whole = end ? d->doc->getSelectionAtIndex(index, s.startIndex(), length - s.startIndex()) : d->doc->getSelectionAtIndex(index, 0, s.endIndex());
+    return whole.isValid() ? Words{whole.text(), linesOf(whole)} : Words{s.text(), linesOf(s)};
+}
+
+PdfStore::Words PdfStore::wordAt(const QString &file, int index, QPointF at) {
+    const Words page = words(file, index);
+    Doc *d = open(file);
+    if (!d || page.lines.isEmpty()) return {};
+    for (const QRectF &r : page.lines) {
+        if (!r.adjusted(-1, -2, 1, 2).contains(at)) continue;
+        // the letter is found by what lies between the point and an end of its line
+        const QPointF on(at.x(), r.center().y());
+        QPdfSelection s = d->doc->getSelection(index, on, QPointF(r.right() - 0.1, r.center().y()));
+        int i = s.isValid() ? s.startIndex() : -1;
+        if (i < 0) {
+            s = d->doc->getSelection(index, QPointF(r.left() + 0.2, r.center().y()), on);
+            if (!s.isValid()) return {};
+            i = s.endIndex() - 1;
+        }
+        auto part = [&](int k) { return k >= 0 && k < page.text.size() && (page.text[k].isLetterOrNumber() || page.text[k].isMark() || page.text[k] == '_'); };
+        if (!part(i) && part(i - 1)) --i;
+        if (!part(i)) return {};
+        int a = i, z = i + 1;
+        while (part(a - 1)) --a;
+        while (part(z)) ++z;
+        const QPdfSelection word = d->doc->getSelectionAtIndex(index, a, z - a);
+        return word.isValid() ? Words{word.text(), linesOf(word)} : Words{};
+    }
+    return {};
+}
+
 void PdfStore::forget(const QString &file) {
+    m_words.removeIf([&](const QHash<QString, Words>::iterator it) { return it.key().startsWith(file + '/'); });
     m_broken.removeIf([&](const QString &k) { return k == file || k.startsWith(file + '/'); });
     for (const QString &k : std::as_const(m_order))
         if (k.startsWith(file + '/')) m_bytes -= m_cache.take(k).sizeInBytes();

@@ -1,4 +1,5 @@
 // Writing: tables, formulas, what comes from ChatGPT, direction keys and copying a style.
+#include "clip.h"
 #include "canvas/formulas.h"
 #include "canvas/markdown.h"
 #include "canvas/pageview.h"
@@ -195,7 +196,7 @@ int main(int argc, char **argv) {
         auto *m = new QMimeData;
         m->setText(text);
         if (!rich.isEmpty()) m->setHtml(rich);
-        QApplication::clipboard()->setMimeData(m);
+        give(m);
     };
     auto fresh = [&](double y = 125) { // an empty page with the caret on it
         view->scene()->clearFocus();
@@ -287,7 +288,7 @@ int main(int argc, char **argv) {
         // copied as a table, for us and for others
         view->formatText("select-table");
         key(Qt::Key_C, Qt::ControlModifier);
-        const QMimeData *m = QApplication::clipboard()->mimeData();
+        const QMimeData *m = copied()->mimeData();
         check(m->text().contains('\t') && m->html().contains("<table border=\"1\"") && m->hasFormat("application/x-shadownote-text"), "a table is copied as a table");
         view->formatText("table-");
         check(!html().contains("<table"), "delete the table");

@@ -1,4 +1,5 @@
 // Pictures as part of the writing: put in while typing, moved between lines, resized, aligned, taken out and put back.
+#include "clip.h"
 #include "canvas/pageview.h"
 #include "canvas/paint.h"
 #include "canvas/richtext.h"
@@ -240,7 +241,9 @@ int main(int argc, char **argv) {
     // ---- pasted
     {
         put("box", 0, true);
-        QApplication::clipboard()->setImage(blue);
+        auto *picture = new QMimeData;
+        picture->setImageData(blue);
+        give(picture);
         v.paste();
         check(lines("box").count('#') == 1, "a copied picture");
         auto *md = new QMimeData;
@@ -254,7 +257,7 @@ int main(int argc, char **argv) {
         md->setHtml("<p>before</p><p><img width=80 src=\"data:image/png;base64," + png.toBase64() + "\"></p><p>between</p><p><img src='" + QUrl::fromLocalFile(file).toString()
                     + "'></p><p><img src=\"" + QUrl::fromLocalFile(outside).toString() + "\"><img src=\"file://server/x.png\"><img src=\"https://example.com/a.png\">after</p>");
         md->setText("before\nbetween\nafter");
-        QApplication::clipboard()->setMimeData(md);
+        give(md);
         v.paste();
         check(lines("box").count('#') == 3 && lines("box").contains("before|#|between|#|after"), "copied words with their pictures: " + lines("box"));
         v.save();

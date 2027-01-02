@@ -39,7 +39,7 @@ jobs:
       - name: Window tests
         shell: pwsh
         run: |
-          foreach ($t in "library_test", "safety_test", "ui_test", "text_test", "onenote_test", "picture_test", "look_test") {
+          foreach ($t in "library_test", "safety_test", "ui_test", "text_test", "onenote_test", "picture_test", "tools_test", "look_test") {
             & ".\build\Release\$t.exe" 2>&1 | Tee-Object -FilePath ui.log
             if ($LASTEXITCODE) {
               $code = $LASTEXITCODE
@@ -82,7 +82,7 @@ jobs:
         run: |
           set -o pipefail
           export QT_QPA_PLATFORM=offscreen
-          { ./build/library_test && ./build/safety_test && ./build/ui_test && ./build/text_test && ./build/onenote_test && ./build/picture_test && ./build/look_test; } 2>&1 | tee ui.log || {
+          { ./build/library_test && ./build/safety_test && ./build/ui_test && ./build/text_test && ./build/onenote_test && ./build/picture_test && ./build/tools_test && ./build/look_test; } 2>&1 | tee ui.log || {
             # the log needs a login to read; failed checks are shown on the run itself
             { grep -E "^FAIL" ui.log; tail -3 ui.log; } | while read -r line; do echo "::error::$line"; done
             exit 1

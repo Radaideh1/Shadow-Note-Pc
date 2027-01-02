@@ -1,5 +1,6 @@
 // One page on screen: the board, everything on it, and all the ways of editing it.
 #pragma once
+#include "code.h"
 #include "core/library.h"
 #include "ink.h"
 #include "paint.h"
@@ -24,6 +25,7 @@ rich::Style ownStyle(const QJsonObject &block, rich::Style st);
 
 class PageView;
 class InkLayer;
+class SmallWindow;
 
 enum class Tool { Type, Lasso, Eraser, Pen, Shape };
 
@@ -76,7 +78,8 @@ public:
     void paintBeyond(QPainter *g, const QRectF &viewportRect) const;
     /// What the look itself puts on a page without a colour of its own, over `viewportRect`: the shade at its
     /// top, and the paper's texture.
-    void paintPaper(QPainter *g, const QRectF &viewportRect) const;
+    void paintPaper(QPainter *g, const QRectF &rect, const QPointF &top, double zoom) const;
+    void paintPaper(QPainter *g, const QRectF &viewportRect) const { paintPaper(g, viewportRect, viewportTransform().map(QPointF(0, 0)), zoom()); }
     /// The drawing some looks have in the corner of the page, in the viewport's coordinates; empty without one.
     QRect corner() const;
     void paintCorner(QPainter *g) const;
@@ -130,6 +133,8 @@ public:
     /// A picture where the writing is: in the text box, on a line of its own. With a place given, or nothing being
     /// written, it goes onto the page (into a text box when the place is in one).
     void insertImage(const QImage &img, QPointF at = {-1, -1}, TextBox *writing = nullptr);
+    /// The same with a picture as a page keeps it.
+    void insertPicture(QJsonObject record, QPointF at, TextBox *writing);
     bool insertImageFile(const QString &path, TextBox *writing = nullptr);
     /// The box being written in, also while a dialog is open.
     TextBox *writingBox() const;
@@ -145,8 +150,14 @@ public:
     void copyLineLink();
     void paste(bool plain = false); // plain: only the letters
     void copySelection();
+    void cutSelection();
     void duplicateSelection();
-    void deleteSelection();
+    void deleteSelection(bool quiet = false);
+    /// The words selected on a PDF page.
+    QString pdfSelection() const;
+    /// A small window over the page that shows another part of it.
+    void setSmallWindow(bool on);
+    SmallWindow *smallWindow() const { return m_small; }
     void eraseAllInk();
     void newTemplateFromPage();
     void scrollToBlock(const QString &blockId);
@@ -187,10 +198,11 @@ private:
     QPoint m_beyond;
     friend class TextBox;
     friend class InkLayer;
+    friend class SmallWindow;
     enum class Src { Mouse, Pen, PenEraser, Finger };
     enum class Act {
         None, Draw, Erase, Lasso, Shape, Pan, Marquee, MoveSel, MoveImage, SizeImage, TurnImage,
-        MoveBlock, SizeBlock, PressBlock, PressPicture, MovePicture, SizePicture, SizeColumn, MoveRuler, TurnRuler, Wheel, TextPass
+        MoveBlock, SizeBlock, PressBlock, PressPicture, MovePicture, SizePicture, SizeColumn, MoveRuler, TurnRuler, Wheel, TextPass, PdfText
     };
 
     // building the scene
@@ -270,6 +282,12 @@ private:
     // ruler and wheel
     QTransform rulerTransform() const;
     void paintRuler(QPainter &g);
+    /// A part of the page as it is, without handles or selections: for the small window.
+    void paintArea(QPainter &g, const QRectF &target, const QRectF &area);
+    void paintSheet(QPainter *g, const QRectF &area, const std::function<void()> &dressing);
+    void clickPaper(QPointF scene);
+    /// What is selected on the page, as it is copied.
+    QJsonObject selected();
     void openWheel(QPointF vp);
     void paintWheel(QPainter &g);
     int wheelAt(QPointF vp) const;
@@ -325,6 +343,20 @@ private:
     double m_boxWidth = 0;   // of its box, before
     bool m_resized = false;
 
+    // words selected on the PDF pages: which page, and the lines on the board
+    struct PdfPick { int page; QList<QRectF> lines; QString text; };
+    QList<PdfPick> m_pdfPicked;
+    int pdfWordsAt(QPointF scene) const; // the PDF page with words at this point; -1: none
+    QPointF onPdf(int page, QPointF scene) const;
+    PdfPick pdfPick(int page, const PdfStore::Words &w) const;
+    void pickPdfWords(QPointF from, QPointF to);
+    void placeCopies(const QJsonObject &copied, std::optional<QPointF> at, bool beside);
+    std::optional<QPointF> m_pasteAt; // where the menu was opened
+    /// The bar above a piece of code: its language and the copy button. True when the press was on one of them.
+    bool codeClick(QPointF scene);
+    code::Part codeAt(QPointF scene, TextBox **box, QTextBlock *block) const;
+    void dressCode(TextBox *t);
+
     // ruler
     QPointF m_rulerPos;
     double m_rulerAngle = 0;
@@ -342,7 +374,9 @@ private:
 
     QRectF m_flash;
     QTimer m_flashTimer;
-    QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_txtBar = nullptr, *m_blkBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
+    QFrame *m_selBar = nullptr, *m_imgBar = nullptr, *m_txtBar = nullptr, *m_blkBar = nullptr, *m_pdfBar = nullptr, *m_card = nullptr, *m_pages = nullptr;
+    SmallWindow *m_small = nullptr;
+    bool m_forSmall = false; // painting for the small window
     QToolButton *m_pill = nullptr, *m_lockBtn = nullptr;
     QString m_ctrlSide;
     bool m_ctrlRight = false, m_shiftRight = false;

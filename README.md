@@ -25,7 +25,9 @@ You can use the PC app alone. The iPad is optional.
 - **Handwriting:** pressure-sensitive pens, highlighters, eraser, lasso, shapes and a ruler.
 - **Typing:** English and Arabic in the same box, tables, LaTeX formulas, to-do lists, and pictures between the lines.
 - **Clean pasting:** answers copied from ChatGPT keep their headings, tables and formulas.
-- **PDFs:** open one, write on it, then print it or save it as a new PDF.
+- **Code:** coloured as in Visual Studio Code, with a button that copies it (`Ctrl+Shift+K`).
+- **PDFs:** open one, write on it, select and copy its text, then print it or save it as a new PDF.
+- **Small window:** keep another part of the page in sight while you write (`Ctrl+Shift+M`).
 - **OneNote import:** open `.one` files with their ink, text, tables and pictures.
 - **Paper:** ruled, grid or dotted, in several colours, with optional A4 guides.
 - **25 themes**, 18 of them with pictures.
@@ -198,6 +200,7 @@ node tests\sync_test.mjs build\Release\snserve.exe
 .\build\Release\text_test.exe
 .\build\Release\onenote_test.exe
 .\build\Release\picture_test.exe
+.\build\Release\tools_test.exe
 .\build\Release\look_test.exe
 ```
 

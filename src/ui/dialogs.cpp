@@ -2,6 +2,8 @@
 #include "pickers.h"
 #include "skin.h"
 #include "theme.h"
+#include "canvas/clip.h"
+#include "canvas/code.h"
 #include "core/backupfile.h"
 #include "core/fold.h"
 #include "core/parallel.h"
@@ -185,7 +187,7 @@ SettingsDialog::SettingsDialog(Library *lib, SyncServer *server, ToolState *tool
     codeRow->addWidget(code);
     codeRow->addStretch();
     auto *copy = button("Copy", codeRow);
-    connect(copy, &QPushButton::clicked, this, [lib] { QApplication::clipboard()->setText(lib->code()); });
+    connect(copy, &QPushButton::clicked, this, [lib] { toClipboard(lib->code()); });
     auto *fresh = button("Make a new code", codeRow);
     connect(fresh, &QPushButton::clicked, this, [this, lib, server, code] {
         if (QMessageBox::question(this, "New pairing code", "Every device will need the new code. Continue?") != QMessageBox::Yes) return;
@@ -561,6 +563,7 @@ static QPixmap pagePicture(const QJsonObject &page, QSize size, double ratio) {
         rich::load(doc.get(), b.value("html").toString(), ownStyle(b, style));
         for (const QJsonValue &i : images)
             if (i.toObject().value("in") == b.value("id")) rich::givePicture(doc.get(), i.toObject());
+        code::dress(doc.get(), true);
         doc->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
         const QPointF at(b.value("x").toDouble(), b.value("y").toDouble());
         all |= QRectF(at, doc->size());
@@ -591,6 +594,7 @@ static QPixmap pagePicture(const QJsonObject &page, QSize size, double ratio) {
         g.translate(t.second);
         QAbstractTextDocumentLayout::PaintContext c;
         c.palette.setColor(QPalette::Text, style.ink);
+        code::paintCards(&g, t.first.get(), true, false);
         t.first->documentLayout()->draw(&g, c);
         g.restore();
     }

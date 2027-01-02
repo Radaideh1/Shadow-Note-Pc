@@ -1,7 +1,10 @@
 // Building the page, its data, undo and the things you insert. Pointer input is in pageinput.cpp.
 #include "pageview.h"
 #include "core/parallel.h"
+#include "clip.h"
+#include "code.h"
 #include "markdown.h"
+#include "smallwindow.h"
 #include "sysimage.h"
 #include "tables.h"
 #include "ui/equation.h"
@@ -72,6 +75,13 @@ public:
         update(area);
     }
     void paint(QPainter *g, const QStyleOptionGraphicsItem *opt, QWidget *) override {
+        if (m_view->m_forSmall) { // at another size: the tiles of the screen stay as they are
+            g->setRenderHint(QPainter::Antialiasing);
+            const QColor ink = m_view->inkColor();
+            for (const Stroke &s : std::as_const(m_view->m_data.strokes))
+                if (s.hl == m_hl && s.box.intersects(opt->exposedRect)) paintStroke(*g, s, ink);
+            return;
+        }
         // tiles are put exactly on whole screen pixels, or seams show between them
         const QTransform device = g->deviceTransform();
         const double scale = device.m11();
@@ -177,7 +187,10 @@ public:
         // a photo is read about as large as it is on screen now, and again when zoomed into
         const QTransform t = g->deviceTransform();
         const int pixels = int(std::ceil(m_obj.value("w").toDouble() * std::hypot(t.m11(), t.m12())));
-        sharpen(m_picture, m_obj, pixels, m_view, [view = m_view] { view->viewport()->update(); });
+        sharpen(m_picture, m_obj, pixels, m_view, [view = m_view] {
+            view->viewport()->update();
+            if (view->smallWindow()) view->smallWindow()->refresh();
+        });
         paintImage(*g, m_obj, m_picture.get());
     }
     void set(const QJsonObject &o, bool light) {
@@ -227,6 +240,14 @@ void TextBox::paint(QPainter *g, const QStyleOptionGraphicsItem *option, QWidget
     fill.setAlpha(80);
     o.palette.setColor(QPalette::Highlight, fill);
     o.palette.setColor(QPalette::HighlightedText, defaultTextColor());
+    if (view && view->m_forSmall) { // only to be read: no caret, no selection, no buttons
+        code::paintCards(g, document(), view->lightPage() || view->m_pdfPage, false);
+        QAbstractTextDocumentLayout::PaintContext plain;
+        plain.palette.setColor(QPalette::Text, defaultTextColor());
+        document()->documentLayout()->draw(g, plain);
+        return;
+    }
+    if (view) code::paintCards(g, document(), view->lightPage() || view->m_pdfPage, true, option->exposedRect);
     QGraphicsTextItem::paint(g, &o, widget);
 }
 
@@ -256,11 +277,9 @@ static const QString kTextMime = "application/x-shadownote-text";
 static const QString kPicturesMime = "application/x-shadownote-pictures"; // of that text: id and data
 
 /// The selected text, without the invisible joiners.
-static void toClipboard(QTextCursor c, bool cut) {
+static void copyWords(QTextCursor c, bool cut) {
     if (!c.hasSelection()) return;
-    auto *md = new QMimeData;
-    const QString html = rich::selected(c);
-    md->setText(rich::selectedText(c));
+    const QString html = rich::selected(c), words = rich::selectedText(c);
     QHash<QString, QString> pictures;
     QJsonArray records;
     for (const rich::TextPicture &p : rich::pictures(c.document()))
@@ -268,17 +287,24 @@ static void toClipboard(QTextCursor c, bool cut) {
             pictures.insert(p.id, o.value("src").toString());
             records << o;
         }
-    md->setHtml(rich::forClipboard(html, pictures));
-    md->setData(kTextMime, html.toUtf8()); // for our own pages: nothing is lost on the way
-    if (records.size() == 1 && md->text().trimmed().isEmpty()) // a picture alone is one to other programs too
-        if (const QImage img = QImage::fromData(dataUrlBytes(records.first().toObject().value("src").toString())); !img.isNull()) md->setImageData(img);
-    if (!records.isEmpty()) md->setData(kPicturesMime, QJsonDocument(records).toJson(QJsonDocument::Compact));
-    QApplication::clipboard()->setMimeData(md);
+    const QString given = rich::forClipboard(html, pictures);
+    QImage img;
+    if (records.size() == 1 && words.trimmed().isEmpty()) // a picture alone is one to other programs too
+        img = QImage::fromData(dataUrlBytes(records.first().toObject().value("src").toString()));
+    toClipboard([=] {
+        auto *md = new QMimeData;
+        md->setText(words);
+        md->setHtml(given);
+        md->setData(kTextMime, html.toUtf8()); // for our own pages: nothing is lost on the way
+        if (!img.isNull()) md->setImageData(img);
+        if (!records.isEmpty()) md->setData(kPicturesMime, QJsonDocument(records).toJson(QJsonDocument::Compact));
+        return md;
+    });
     if (cut) c.removeSelectedText();
 }
 
 void PageView::copyText(bool cut) {
-    if (m_lastBox && m_lastBox->view) toClipboard(m_lastBox->textCursor(), cut && !m_readOnly);
+    if (m_lastBox && m_lastBox->view) copyWords(m_lastBox->textCursor(), cut && !m_readOnly);
 }
 
 static bool joinerAt(const QTextDocument *doc, int pos) { return pos >= 0 && doc->characterAt(pos) == QChar(0x200D); }
@@ -300,8 +326,8 @@ bool TextBox::sceneEvent(QEvent *e) {
 void TextBox::keyPressEvent(QKeyEvent *e) {
     if (!view) return;
     QTextCursor c = textCursor();
-    if (e->matches(QKeySequence::Copy)) { toClipboard(c, false); return; }
-    if (e->matches(QKeySequence::Cut)) { toClipboard(c, true); return; }
+    if (e->matches(QKeySequence::Copy)) { copyWords(c, false); return; }
+    if (e->matches(QKeySequence::Cut)) { copyWords(c, true); return; }
     // the joiners between colours are not characters to the person typing: step over them
     if (!c.hasSelection() && (e->key() == Qt::Key_Backspace || e->key() == Qt::Key_Delete)) {
         const bool back = e->key() == Qt::Key_Backspace;
@@ -346,7 +372,8 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
     if (const auto q = quick.constFind(key); ctrl && q != quick.constEnd()) { view->formatText(q->first, q->second); return; }
     if (ctrlShift && (key == Qt::Key_Greater || key == Qt::Key_Period)) { view->formatText("grow", 1); return; }
     if (ctrlShift && (key == Qt::Key_Less || key == Qt::Key_Comma)) { view->formatText("grow", -1); return; }
-    if (ctrlShift && key == Qt::Key_H) { view->formatText("highlight", "#fff3a3"); return; }
+    if (ctrlShift && key == Qt::Key_H) { view->formatText("highlight", "last"); return; }
+    if (ctrlShift && key == Qt::Key_K) { view->formatText("code"); return; }
     if ((e->modifiers() & Qt::AltModifier) && !(e->modifiers() & Qt::ControlModifier) && (key == Qt::Key_Equal || key == Qt::Key_Plus)) {
         view->editFormula();
         return;
@@ -366,6 +393,28 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
     if (key == Qt::Key_Return || key == Qt::Key_Enter) {
         if (ctrl && c.currentTable()) { view->formatText("row+"); return; } // as in OneNote
         if (c.hasSelection()) c.removeSelectedText();
+        if (c.blockFormat().stringProperty(rich::TagProp) == "pre" && !ctrl) {
+            const QString text = c.block().text();
+            const int at = c.positionInBlock();
+            if (at == text.size() && at > 0 && text.endsWith(QChar::LineSeparator) && !(mods & Qt::ShiftModifier)) {
+                // Enter on an empty last line ends the code
+                c.beginEditBlock();
+                c.deletePreviousChar();
+                QTextBlockFormat bf = c.blockFormat();
+                bf.clearProperty(rich::IdProp);
+                c.insertBlock(bf, c.charFormat());
+                rich::setBlockTag(c, "div", view->textStyle(this));
+                rich::setDirection(c, "auto");
+                c.endEditBlock();
+            } else { // the next line begins as far in as this one
+                const int from = int(text.lastIndexOf(QChar::LineSeparator, at - 1)) + 1;
+                int in = 0;
+                while (from + in < at && (text[from + in] == ' ' || text[from + in] == '\t')) ++in;
+                c.insertText(QChar(QChar::LineSeparator) + text.mid(from, in), c.charFormat());
+            }
+            setTextCursor(c);
+            return;
+        }
         if (mods & Qt::ShiftModifier) {
             c.insertText(QString(QChar::LineSeparator), rich::typing(c.charFormat()));
             setTextCursor(c);
@@ -392,6 +441,10 @@ void TextBox::keyPressEvent(QKeyEvent *e) {
     }
     // Backspace before the first letter takes the bullet away first
     if (key == Qt::Key_Backspace && !c.hasSelection() && c.atBlockStart() && c.currentList()) { view->formatText("outdent"); return; }
+    if (key == Qt::Key_Backspace && !c.hasSelection() && c.atBlockStart() && c.block().text().isEmpty() && c.blockFormat().stringProperty(rich::TagProp) == "pre") {
+        view->formatText("code");
+        return;
+    }
     // what is typed after a formula, a link or a box is plain again
     const bool writes = !e->text().isEmpty() && e->text().at(0).isPrint() && !(ctrl || ctrlAlt || ctrlShift);
     if (writes && !c.hasSelection()) {
@@ -492,6 +545,7 @@ PageView::PageView(Library *lib, ToolState *tools, QWidget *parent) : QGraphicsV
             auto *p = static_cast<PdfItem *>(i);
             if (p->m_r.file == file && p->m_r.index == page) p->update();
         }
+        if (m_small) m_small->refresh();
         fillThumbnails();
     });
     buildBars();
@@ -504,6 +558,7 @@ PageView::~PageView() {
     // and let go here, while everything those calls read is still alive.
     setScene(nullptr);
     m_scene.clear();
+    delete std::exchange(m_small, nullptr);
 }
 
 QColor PageView::paperColor() const {
@@ -561,12 +616,14 @@ void PageView::open(const QString &id) {
         verticalScrollBar()->setValue(verticalScrollBar()->minimum());
     }
     updateBars();
+    if (m_small) m_small->pageOpened();
     emit stateChanged();
 }
 
 void PageView::close() {
     save();
     m_id.clear();
+    setSmallWindow(false);
     reload();
 }
 
@@ -645,6 +702,7 @@ void PageView::trimMemory() {
 void PageView::restyle() {
     commitTexts();
     rebuild();
+    if (m_small) m_small->restyle();
 }
 
 void PageView::rebuild() {
@@ -702,6 +760,7 @@ void PageView::rebuild() {
             connect(m_title->document(), &QTextDocument::contentsChanged, this, [this] {
                 placeDate();
                 if (!m_loading) m_titleTimer.start();
+                if (m_small) m_small->refresh();
             });
             const double created = m_lib->item(m_id).value("createdAt").toDouble();
             const QDateTime dt = created > 0 ? QDateTime::fromMSecsSinceEpoch(qint64(created)) : QDateTime::currentDateTime();
@@ -730,6 +789,7 @@ void PageView::rebuild() {
     buildCard();
     updatePill();
     updateBars();
+    if (m_small) m_small->refresh();
     viewport()->update();
     emit stateChanged();
 }
@@ -829,6 +889,7 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     for (const QJsonObject &o : std::as_const(m_data.images))
         if (o.value("in").toString() == id) rich::givePicture(doc, o);
     lookPictures(t, doc);
+    code::dress(doc, lightPage() || m_pdfPage);
     t->setDocument(doc);
     t->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
     t->setPos(b.value("x").toDouble(), b.value("y").toDouble());
@@ -836,7 +897,10 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
     t->view = this;
     styleTextBox(t);
     m_boxes.insert(id, t);
-    connect(t->document(), &QTextDocument::contentsChanged, this, [this, id] {
+    connect(t->document(), &QTextDocument::contentsChanged, this, [this, id, doc = t->document(), had = t->document()->revision()]() mutable {
+        // the colours of code are only laid over the words: nothing was written
+        if (had == doc->revision()) return;
+        had = doc->revision();
         if (m_loading) return;
         rejoinLater(id);
         if (!m_textUndoPending) {
@@ -853,7 +917,11 @@ TextBox *PageView::addTextItem(const QJsonObject &b) {
 }
 
 void PageView::lookPictures(TextBox *t, QTextDocument *doc) {
-    rich::showPictures(doc, [t = QPointer<TextBox>(t)] { if (t) t->update(); });
+    rich::showPictures(doc, [t = QPointer<TextBox>(t)] {
+        if (!t) return;
+        t->update();
+        if (t->view && t->view->m_small) t->view->m_small->refresh();
+    });
 }
 
 TextBox *PageView::writingBox() const {
@@ -1028,6 +1096,8 @@ void PageView::rejoinLater(const QString &blockId) {
     QTimer::singleShot(0, this, [this, blockId] {
         TextBox *t = m_boxes.value(blockId);
         if (!t) return;
+        rich::roomForCode(t->document());
+        dressCode(t);
         QTextCursor c = t->textCursor();
         // the cursor is remembered as a count of real characters, the joiners not counted
         auto real = [t](int pos) {
@@ -1090,6 +1160,7 @@ void PageView::markDirty() {
     if (m_loading || m_id.isEmpty()) return;
     m_dirty = true;
     m_saveTimer.start();
+    if (m_small) m_small->refresh();
     layoutBoard(true); // room for what now reaches past the edge
 }
 
@@ -1232,11 +1303,15 @@ double PageView::blockHeight(const QString &id) const {
     return t ? t->boundingRect().height() : 40;
 }
 
-void PageView::addInk(const Stroke &s) { (s.hl ? m_hl : m_pen)->add(s); }
+void PageView::addInk(const Stroke &s) {
+    (s.hl ? m_hl : m_pen)->add(s);
+    if (m_small) m_small->refresh(true); // new ink is there at once
+}
 
 void PageView::inkChanged(const QRectF &area) {
     if (m_hl) m_hl->invalidate(area);
     if (m_pen) m_pen->invalidate(area);
+    if (m_small) m_small->refresh();
 }
 
 void PageView::setPaper(const QString &key, const QJsonValue &v) {
@@ -1276,6 +1351,7 @@ void PageView::setZoom(double z, const QPoint &anchor) {
     horizontalScrollBar()->setValue(horizontalScrollBar()->value() + int(std::round(after.x() - at.x())));
     verticalScrollBar()->setValue(verticalScrollBar()->value() + int(std::round(after.y() - at.y())));
     updateBars();
+    if (m_small) m_small->followPage();
     emit stateChanged();
 }
 
@@ -1384,7 +1460,9 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             f.setProperty(QTextFormat::FontPixelSize, to);
         });
     } else if (what == "color") {
-        const QColor col(value.toString());
+        const bool last = value.toString() == "last";
+        const QColor col(last ? Theme::get().prefs().value("text/colour", "#e5534b").toString() : value.toString());
+        if (!last && col.isValid()) Theme::get().prefs().setValue("text/colour", col.name());
         change([&](QTextCharFormat &f) {
             if (f.boolProperty(rich::AutoInkProp) && !col.isValid()) return;
             f.clearProperty(rich::AutoInkProp);
@@ -1393,7 +1471,17 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             else f.clearForeground();
         });
     } else if (what == "highlight") {
-        const QColor col(value.toString()), dark("#1d1d1f");
+        // "last": the colour chosen last, or none where it is already
+        const bool last = value.toString() == "last";
+        QColor col(last ? Theme::get().prefs().value("text/highlight", "#fff3a3").toString() : value.toString());
+        const QColor dark("#1d1d1f");
+        if (last) {
+            QTextCursor on = c;
+            takeWord(on);
+            if (allHave(on, [&](const QTextCharFormat &f) { return f.background().style() != Qt::NoBrush && f.background().color() == col; })) col = QColor();
+        } else if (col.isValid()) {
+            Theme::get().prefs().setValue("text/highlight", col.name());
+        }
         change([&](QTextCharFormat &f) {
             f.clearProperty(rich::MarkProp);
             if (col.isValid()) {
@@ -1452,6 +1540,11 @@ void PageView::formatText(const QString &what, const QVariant &value) {
             f = n;
         });
         c.endEditBlock();
+    } else if (what == "code" || (what == "style" && value.toString() == "pre")) {
+        const bool already = c.blockFormat().stringProperty(rich::TagProp) == "pre";
+        if (what == "code" || !already) t->setTextCursor(rich::toggleCode(c, st));
+    } else if (what == "language") {
+        rich::setLanguage(c, value.toString());
     } else if (what == "style") {
         rich::setBlockTag(c, value.toString(), st);
     } else if (what == "bullets" || what == "numbers") {
@@ -1557,6 +1650,7 @@ void PageView::formatText(const QString &what, const QVariant &value) {
         t->setTextCursor(c);
         widenFor(t);
     }
+    dressCode(t);
     emit stateChanged();
 }
 
@@ -1593,6 +1687,11 @@ void PageView::paintStyle(bool on) {
 }
 
 void PageView::insertTextBox() { insertHtml({}, newSpot()); }
+
+/// Code that has just come into a box gets its colours and its card.
+void PageView::dressCode(TextBox *t) {
+    if (t && t->view) code::dress(t->document(), lightPage() || m_pdfPage);
+}
 
 /// A table of many columns gets a box it can be read in.
 void PageView::widenFor(TextBox *t) {
@@ -1699,7 +1798,10 @@ QJsonObject PageView::pictureRecord(const QImage &source) const {
 
 void PageView::insertImage(const QImage &source, QPointF at, TextBox *writing) {
     if (m_id.isEmpty() || m_readOnly || source.isNull()) return;
-    QJsonObject o = pictureRecord(source);
+    insertPicture(pictureRecord(source), at, writing);
+}
+
+void PageView::insertPicture(QJsonObject o, QPointF at, TextBox *writing) {
     const QString id = o.value("id").toString();
     double w = o.value("w").toDouble(), h = o.value("h").toDouble();
     Drop to;
@@ -1820,7 +1922,7 @@ static QString clipboardLink() {
 
 void PageView::copyPageLink() {
     if (m_id.isEmpty()) return;
-    QApplication::clipboard()->setText("nlink:" + m_id);
+    toClipboard("nlink:" + m_id);
     emit toast("Page link copied — paste it anywhere with Ctrl+V");
 }
 
@@ -1828,7 +1930,7 @@ void PageView::copyLineLink() {
     TextBox *t = m_lastBox;
     if (!t || !t->view) { emit toast("Put the cursor in a line first"); return; }
     QTextCursor c = t->textCursor();
-    QString id = c.blockFormat().stringProperty(rich::IdProp);
+    QString id = rich::storedId(c.blockFormat());
     if (id.isEmpty()) {
         id = newId();
         QTextBlockFormat f;
@@ -1838,7 +1940,7 @@ void PageView::copyLineLink() {
         markDirty();
         save();
     }
-    QApplication::clipboard()->setText("nlink:" + m_id + '/' + id);
+    toClipboard("nlink:" + m_id + '/' + id);
     emit toast("Link to this line copied");
 }
 
@@ -1917,62 +2019,94 @@ static QString givenPictures(const QString &html, double room, const std::functi
     return made + html.mid(from);
 }
 
+/// Things copied on a page, put on this one. Without a place they go a little beside where they were, or into the
+/// middle of the view when that is out of sight. `beside`: always beside.
+void PageView::placeCopies(const QJsonObject &o, std::optional<QPointF> at, bool beside) {
+    if (m_id.isEmpty() || m_readOnly) return;
+    QRectF all;
+    for (const QJsonValue &v : o.value("strokes").toArray()) { Stroke s = Stroke::fromJson(v.toObject()); s.updateBox(); all |= s.box; }
+    for (const QJsonValue &v : o.value("images").toArray()) if (!standsInText(v.toObject())) all |= imageRect(v.toObject());
+    for (const QJsonValue &v : o.value("blocks").toArray()) all |= blockRect(v.toObject());
+    if (all.isNull()) return;
+    QPointF d(24, 24);
+    const QRectF seen = mapToScene(viewport()->rect()).boundingRect();
+    if (at) d = *at - all.topLeft();
+    else if (!beside && !seen.contains(all.translated(d).center())) d = seen.center() - all.center();
+    d = {std::round(std::max(d.x(), -all.left())), std::round(std::max(d.y(), -all.top()))};
+    pushUndo();
+    m_caret.reset();
+    clearSelection();
+    for (const QJsonValue &v : o.value("strokes").toArray()) {
+        Stroke s = Stroke::fromJson(v.toObject());
+        s.raw.insert("id", newId());
+        s.translate(d.x(), d.y());
+        m_selStrokes.insert(int(m_data.strokes.size()));
+        m_data.strokes << s;
+    }
+    QHash<QString, QString> boxes; // those with pictures in them: the old id and the new
+    QHash<QString, QHash<QString, QString>> named;
+    for (const QJsonValue &v : o.value("images").toArray())
+        if (const QJsonObject i = v.toObject(); standsInText(i)) {
+            boxes.insert(i.value("in").toString(), newId());
+            named[i.value("in").toString()].insert(i.value("id").toString(), newId());
+        }
+    for (const char *key : {"images", "blocks"}) { // the text is given its pictures when it is made
+        for (const QJsonValue &v : o.value(QLatin1String(key)).toArray()) {
+            QJsonObject x = v.toObject();
+            const QString was = x.value("id").toString(), in = x.value("in").toString();
+            x.insert("id", !in.isEmpty() ? named.value(in).value(was) : boxes.value(was, newId()));
+            if (!in.isEmpty()) x.insert("in", boxes.value(in));
+            if (named.contains(was)) {
+                QString html = x.value("html").toString();
+                const auto ids = named.value(was);
+                for (auto it = ids.begin(); it != ids.end(); ++it) html.replace("<img data-id=\"x-" + it.key() + '"', "<img data-id=\"x-" + it.value() + '"');
+                x.insert("html", html);
+            }
+            x.insert("x", x.value("x").toDouble() + d.x());
+            x.insert("y", x.value("y").toDouble() + d.y());
+            if (QLatin1String(key) == QLatin1String("blocks")) {
+                m_selBlocks.insert(x.value("id").toString());
+                m_data.blocks << x;
+                addTextItem(x);
+            } else {
+                if (in.isEmpty()) m_selImages.insert(x.value("id").toString());
+                m_data.images << x;
+            }
+        }
+    }
+    placeImages();
+    if (m_selImages.size() == 1 && m_selStrokes.isEmpty() && m_selBlocks.isEmpty() && m_tools->tool == Tool::Type) {
+        m_selImage = *m_selImages.cbegin(); // one picture: with its handles
+        m_selImages.clear();
+    }
+    inkChanged();
+    markDirty();
+    updateBars();
+    viewport()->update();
+}
+
 void PageView::paste(bool plain) {
     if (m_id.isEmpty() || m_readOnly) return;
     const QMimeData *m = QApplication::clipboard()->mimeData();
     if (!m) return;
     TextBox *t = m_lastBox && m_lastBox->view && m_lastBox->hasFocus() ? m_lastBox.data() : nullptr;
+    const std::optional<QPointF> spot = std::exchange(m_pasteAt, {});
     if (m->hasFormat("application/x-shadownote")) {
         const QJsonObject o = QJsonDocument::fromJson(m->data("application/x-shadownote")).object();
-        pushUndo();
-        const double d = 24;
-        clearSelection();
-        for (const QJsonValue &v : o.value("strokes").toArray()) {
-            Stroke s = Stroke::fromJson(v.toObject());
-            s.raw.insert("id", newId());
-            s.translate(d, d);
-            m_selStrokes.insert(int(m_data.strokes.size()));
-            m_data.strokes << s;
+        const QJsonArray images = o.value("images").toArray();
+        // a picture alone goes where one is writing
+        if (t && images.size() == 1 && o.value("strokes").toArray().isEmpty() && o.value("blocks").toArray().isEmpty() && !images.first().toObject().contains("tpl")) {
+            QJsonObject one = images.first().toObject();
+            for (const char *k : {"lock", "back", "in"}) one.remove(QLatin1String(k));
+            one.insert("id", newId());
+            one.insert("r", 0);
+            insertPicture(one, {-1, -1}, t);
+            return;
         }
-        QHash<QString, QString> boxes; // those with pictures in them: the old id and the new
-        QHash<QString, QHash<QString, QString>> named;
-        for (const QJsonValue &v : o.value("images").toArray())
-            if (const QJsonObject i = v.toObject(); standsInText(i)) {
-                boxes.insert(i.value("in").toString(), newId());
-                named[i.value("in").toString()].insert(i.value("id").toString(), newId());
-            }
-        for (const char *key : {"images", "blocks"}) { // the text is given its pictures when it is made
-            for (const QJsonValue &v : o.value(QLatin1String(key)).toArray()) {
-                QJsonObject x = v.toObject();
-                const QString was = x.value("id").toString(), in = x.value("in").toString();
-                x.insert("id", !in.isEmpty() ? named.value(in).value(was) : boxes.value(was, newId()));
-                if (!in.isEmpty()) x.insert("in", boxes.value(in));
-                if (named.contains(was)) {
-                    QString html = x.value("html").toString();
-                    const auto ids = named.value(was);
-                    for (auto it = ids.begin(); it != ids.end(); ++it) html.replace("<img data-id=\"x-" + it.key() + '"', "<img data-id=\"x-" + it.value() + '"');
-                    x.insert("html", html);
-                }
-                x.insert("x", x.value("x").toDouble() + d);
-                x.insert("y", x.value("y").toDouble() + d);
-                if (QLatin1String(key) == QLatin1String("blocks")) {
-                    m_selBlocks.insert(x.value("id").toString());
-                    m_data.blocks << x;
-                    addTextItem(x);
-                } else {
-                    if (in.isEmpty()) m_selImages.insert(x.value("id").toString());
-                    m_data.images << x;
-                }
-            }
-        }
-        placeImages();
-        inkChanged();
-        markDirty();
-        updateBars();
-        viewport()->update();
+        placeCopies(o, spot ? spot : m_caret, false);
         return;
     }
-    if (!t && m->hasImage()) { insertImage(qvariant_cast<QImage>(m->imageData())); return; }
+    if (!t && m->hasImage()) { insertImage(qvariant_cast<QImage>(m->imageData()), spot.value_or(QPointF(-1, -1))); return; }
     if (!t && m->hasUrls()) {
         for (const QUrl &u : m->urls()) insertImageFile(u.toLocalFile());
         return;
@@ -2004,7 +2138,12 @@ void PageView::paste(bool plain) {
         // Markdown and LaTeX, as ChatGPT and others give them, unless the page they were copied from has them drawn already
         static const QRegularExpression drawn("<(h[1-6]|b|strong|li|table|math|blockquote|pre)[\\s>]|class=\"[^\"]*katex|data-math=", QRegularExpression::CaseInsensitiveOption);
         const bool written = md::looksLike(text);
-        if (m->hasHtml() && !(written && !m->html().contains(drawn))) {
+        // from a code editor: words of one width whose spaces and lines count
+        static const QRegularExpression editor("<(div|span|pre)[^>]*style=[\"'][^>]*(Consolas|Courier|Menlo|Monaco|monospace|Mono)[^>]*white-space:\\s*pre", QRegularExpression::CaseInsensitiveOption);
+        if (m->hasHtml() && text.contains('\n') && m->html().left(3000).contains(editor)) {
+            html = "<pre dir=\"ltr\">" + QString(text).remove('\r').toHtmlEscaped() + "</pre>";
+            while (html.endsWith("\n</pre>")) html.remove(html.size() - 7, 1);
+        } else if (m->hasHtml() && !(written && !m->html().contains(drawn))) {
             const QString own = givenPictures(m->html(), t ? t->textWidth() : 620, [this](const QImage &i) { return pictureRecord(i); }, &pictures);
             QStringList ids;
             for (const QJsonObject &o : std::as_const(pictures)) ids << o.value("id").toString();
@@ -2028,8 +2167,9 @@ void PageView::paste(bool plain) {
         lookPictures(t, t->document());
         t->setTextCursor(c);
         widenFor(t);
+        dressCode(t);
     } else {
-        insertHtml(html, newSpot());
+        insertHtml(html, spot.value_or(newSpot()));
         if (TextBox *made = m_boxes.value(m_data.blocks.last().value("id").toString())) {
             for (const QJsonObject &o : std::as_const(pictures)) rich::givePicture(made->document(), o);
             lookPictures(made, made->document());
@@ -2062,7 +2202,7 @@ void PageView::scrollToBlock(const QString &blockId) {
     for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it) {
         TextBox *t = it.value();
         for (QTextBlock b = t->document()->begin(); b.isValid(); b = b.next()) {
-            if (b.blockFormat().stringProperty(rich::IdProp) != blockId) continue;
+            if (b.blockFormat().stringProperty(rich::IdProp) != rich::bareId(blockId)) continue;
             const QRectF r = t->document()->documentLayout()->blockBoundingRect(b).translated(t->pos());
             centerOn(r.center());
             flashRect(r);
@@ -2118,6 +2258,7 @@ void PageView::buildBars() {
                        });
         m.exec(QCursor::pos());
     });
+    barButton(m_selBar, "Cut", "Cut (Ctrl+X)", [this] { cutSelection(); });
     barButton(m_selBar, "Copy", "Copy (Ctrl+C)", [this] { copySelection(); });
     barButton(m_selBar, "Duplicate", "Duplicate (Ctrl+D)", [this] { duplicateSelection(); });
     barButton(m_selBar, "Template", "Keep as my template", [this] { newTemplateFromPage(); });
@@ -2140,6 +2281,9 @@ void PageView::buildBars() {
     auto turn = [change](double d) {
         change([d](QJsonObject &o) { o.insert("r", std::fmod(o.value("r").toDouble() + d + 360, 360)); });
     };
+    barButton(m_imgBar, "Cut", "Cut (Ctrl+X)", [this] { cutSelection(); });
+    barButton(m_imgBar, "Copy", "Copy (Ctrl+C)", [this] { copySelection(); emit toast("Picture copied"); });
+    barButton(m_imgBar, "Duplicate", "Duplicate (Ctrl+D)", [this] { duplicateSelection(); });
     barButton(m_imgBar, "−90°", "Rotate left", [turn] { turn(-90); });
     barButton(m_imgBar, "+90°", "Rotate right", [turn] { turn(90); });
     barButton(m_imgBar, "0°", "Straighten", [change] { change([](QJsonObject &o) { o.insert("r", 0); }); });
@@ -2153,6 +2297,8 @@ void PageView::buildBars() {
     barButton(m_imgBar, "Delete", "Delete (Del)", [this] { deleteSelection(); });
 
     m_txtBar = makeBar(viewport());
+    barButton(m_txtBar, "Cut", "Cut (Ctrl+X)", [this] { copyText(true); updateBars(); });
+    barButton(m_txtBar, "Copy", "Copy (Ctrl+C)", [this] { copyText(false); emit toast("Picture copied"); });
     for (const auto &[text, side] : {std::pair{"Left", "left"}, {"Middle", "center"}, {"Right", "right"}})
         barButton(m_txtBar, text, "Where it stands on its line", [this, side = QString(side)] { formatText("align", side); updateBars(); viewport()->update(); });
     barButton(m_txtBar, "Out of the text", "Put it on the page by itself", [this] { pictureOutOfText(); });
@@ -2161,7 +2307,12 @@ void PageView::buildBars() {
     });
 
     m_blkBar = makeBar(viewport());
+    barButton(m_blkBar, "Cut", "Cut (Ctrl+X)", [this] { cutSelection(); });
+    barButton(m_blkBar, "Copy", "Copy (Ctrl+C)", [this] { copySelection(); });
     barButton(m_blkBar, "Delete box", "Delete (Del)", [this] { deleteSelection(); });
+
+    m_pdfBar = makeBar(viewport());
+    barButton(m_pdfBar, "Copy", "Copy the selected words (Ctrl+C)", [this] { copySelection(); });
 
     m_pill = new QToolButton(viewport());
     m_pill->setObjectName("toast");
@@ -2208,6 +2359,13 @@ void PageView::updateBars() {
     else m_txtBar->hide();
     if (m_boxes.contains(m_selBlock) && m_act == Act::None) place(m_blkBar, m_boxes.value(m_selBlock)->sceneBoundingRect());
     else m_blkBar->hide();
+    if (!m_pdfPicked.isEmpty() && m_act == Act::None) {
+        QRectF r;
+        for (const PdfPick &p : std::as_const(m_pdfPicked)) for (const QRectF &l : p.lines) r |= l;
+        place(m_pdfBar, r);
+    } else {
+        m_pdfBar->hide();
+    }
     updatePill();
 }
 
@@ -2387,6 +2545,7 @@ void PageView::resizeEvent(QResizeEvent *e) {
     QGraphicsView::resizeEvent(e);
     if (m_card) m_card->move(viewport()->width() - m_card->width() - 16, 14);
     if (m_pages) m_pages->setGeometry(viewport()->width() - 196, 8, 188, viewport()->height() - 60);
+    if (m_small) m_small->settle();
     updateBars();
 }
 
@@ -2400,7 +2559,25 @@ void PageView::scrollContentsBy(int dx, int dy) {
     }
     if (m_card) m_card->move(viewport()->width() - m_card->width() - 16, 14);
     if (m_pages) m_pages->setGeometry(viewport()->width() - 196, 8, 188, viewport()->height() - 60);
+    if (m_small) m_small->settle(); // and the frame goes along with the page
     updateBars();
+}
+
+void PageView::setSmallWindow(bool on) {
+    if (on == (m_small != nullptr)) return;
+    if (on) {
+        if (m_id.isEmpty()) return;
+        m_small = new SmallWindow(this);
+        m_small->pageOpened();
+    } else {
+        // it may have asked for this itself
+        SmallWindow *gone = std::exchange(m_small, nullptr);
+        gone->hide();
+        gone->handle()->hide();
+        gone->deleteLater();
+    }
+    viewport()->update();
+    emit stateChanged();
 }
 
 // ---------------------------------------------------------------- painting
@@ -2408,27 +2585,59 @@ void PageView::scrollContentsBy(int dx, int dy) {
 void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     const Theme &th = Theme::get();
     g->fillRect(rect, th.c(th.p().desk));
-    if (m_id.isEmpty()) return;
-    const QRectF board(QPointF(0, 0), m_board);
-    const QRectF area = rect.intersected(board);
+    if (m_id.isEmpty() || m_pdfPage) return;
+    const QRectF area = rect.intersected(QRectF(QPointF(0, 0), m_board));
     if (area.isEmpty()) return;
-    if (m_pdfPage) return;
-    g->fillRect(area, paperColor());
     const bool dressed = th.skin() && th.skin()->paper;
-    if (dressed) {
+    paintSheet(g, area, [&] {
+        if (!dressed) return;
         g->save();
         g->resetTransform();
-        paintPaper(g, viewportTransform().mapRect(area).intersected(QRectF(viewport()->rect())));
+        paintPaper(g, viewportTransform().mapRect(area).intersected(QRectF(viewport()->rect())), viewportTransform().map(QPointF(0, 0)), zoom());
         g->restore();
-    }
-    g->setRenderHint(QPainter::Antialiasing, false);
-    paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor(), headArea());
+    });
     if (dressed) {
         g->save();
         g->resetTransform();
+        g->setRenderHint(QPainter::Antialiasing, false);
         paintCorner(g);
         g->restore();
     }
+}
+
+void PageView::paintArea(QPainter &g, const QRectF &target, const QRectF &area) {
+    const Theme &th = Theme::get();
+    g.fillRect(target, th.c(th.p().desk));
+    const QRectF sheet = area.intersected(QRectF(QPointF(0, 0), m_board));
+    if (sheet.isEmpty()) return;
+    const double k = target.width() / area.width();
+    const QPointF origin = target.topLeft() - area.topLeft() * k;
+    if (!m_pdfPage) {
+        g.save();
+        g.translate(origin);
+        g.scale(k, k);
+        paintSheet(&g, sheet, [&] {
+            if (!th.skin() || !th.skin()->paper) return;
+            g.save();
+            g.resetTransform();
+            paintPaper(&g, QRectF(origin + sheet.topLeft() * k, sheet.size() * k), origin, k);
+            g.restore();
+        });
+        g.restore();
+    }
+    m_forSmall = true;
+    g.setRenderHints(QPainter::Antialiasing | QPainter::TextAntialiasing | QPainter::SmoothPixmapTransform);
+    m_scene.render(&g, target, area, Qt::IgnoreAspectRatio);
+    m_forSmall = false;
+}
+
+/// The paper, its lines and the A4 guides. `dressing`: what the look puts between paper and lines.
+void PageView::paintSheet(QPainter *g, const QRectF &area, const std::function<void()> &dressing) {
+    const Theme &th = Theme::get();
+    g->fillRect(area, paperColor());
+    dressing();
+    g->setRenderHint(QPainter::Antialiasing, false);
+    paintRules(*g, area, m_paper, paperColor(), false, th.skin() ? th.skin()->rule : QColor(), headArea());
     if (m_paper.value("a4").toBool()) {
         const QSizeF cell = a4Cell(m_paper);
         const int columns = std::max(1, int(std::round(m_board.width() / cell.width())));
@@ -2449,17 +2658,16 @@ void PageView::drawBackground(QPainter *g, const QRectF &rect) {
     g->setRenderHint(QPainter::Antialiasing, true);
 }
 
-void PageView::paintPaper(QPainter *g, const QRectF &r) const {
+void PageView::paintPaper(QPainter *g, const QRectF &r, const QPointF &top, double zoom) const {
     const Skin *k = Theme::get().skin();
     if (!k || !k->paper || m_id.isEmpty() || m_pdfPage || !m_paper.value("bg").toString().isEmpty() || r.isEmpty()) return;
-    const QPointF top = viewportTransform().map(QPointF(0, 0));
     if (k->wash) {
         QColor from = QColor::fromRgb(k->wash), to = from;
         to.setAlpha(0);
-        QLinearGradient down(0, top.y(), 0, top.y() + 900 * zoom());
+        QLinearGradient down(0, top.y(), 0, top.y() + 900 * zoom);
         down.setColorAt(0, from);
         down.setColorAt(1, to);
-        g->fillRect(r.intersected(QRectF(r.left(), top.y() - 100, r.width(), 900 * zoom() + 100)), down);
+        g->fillRect(r.intersected(QRectF(r.left(), top.y() - 100, r.width(), 900 * zoom + 100)), down);
     }
     skin::grain(*g, r.toAlignedRect(), top.toPoint());
 }

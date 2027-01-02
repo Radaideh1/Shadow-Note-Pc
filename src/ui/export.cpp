@@ -96,6 +96,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
         for (const QJsonObject &o : d.images)
             if (o.value("in") == b.value("id")) rich::givePicture(doc.get(), o);
         doc->setTextWidth(std::max(60.0, b.value("w").toDouble(300)));
+        code::dress(doc.get(), true);
         // text made for dark pages gets print colours
         for (auto block = doc->begin(); block.isValid(); block = block.next())
             for (auto it = block.begin(); !it.atEnd(); ++it) {
@@ -188,6 +189,7 @@ static bool paintSheets(const PageView &v, QPrinter &printer, QList<Under> *unde
             g.translate(t.at);
             QAbstractTextDocumentLayout::PaintContext ctx;
             ctx.palette.setColor(QPalette::Text, QColor("#1d1d1f"));
+            code::paintCards(&g, t.doc.get(), true, false);
             t.doc->documentLayout()->draw(&g, ctx);
             g.restore();
         }

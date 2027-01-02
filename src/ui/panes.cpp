@@ -1,4 +1,5 @@
 #include "panes.h"
+#include "canvas/clip.h"
 #include "pickers.h"
 #include "skin.h"
 #include "theme.h"
@@ -931,7 +932,7 @@ void Panes::menu(const QString &id, const QPoint &at) {
     if (type == "page") {
         m.addAction("Open on the right", this, [this, id] { emit openAside(id); });
         m.addAction("Copy link", this, [this, id] {
-            QApplication::clipboard()->setText("nlink:" + id);
+            toClipboard("nlink:" + id);
             emit toast("Page link copied — paste it anywhere with Ctrl+V");
         });
     }

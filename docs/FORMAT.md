@@ -63,6 +63,9 @@ only `data-id`, `dir`, `colspan` and colours, so what it would drop is written i
 borders, `x-tN` gives it a width of N pixels instead of the whole box, with `mc`/`mr` (in the middle, at the right) and `iN` (N pixels
 further in), as in `x-nb-t599-mc`; on a cell `x-` is followed by `ac`/`al`/`ar` (alignment), `rN` (rowspan) and `wN` (width in percent), joined by `-`.
 
+Code is one `<pre dir="ltr">` with line breaks in it. Its language, when it is known, ends the id of the line: `data-id="ID-lg-python"`
+(a short lower-case name; without it the language is guessed). Colours are never stored: each app draws its own.
+
 ## Files
 Binary files (PDFs) have `{id, name, type, size}` and their bytes. A doc refers to them by `id`.
 

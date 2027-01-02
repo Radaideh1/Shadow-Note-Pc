@@ -1,5 +1,6 @@
 // Drives the real window: typing, drawing, erasing, shapes, undo, links, PDF, print, backup.
 // Uses a throwaway data folder and settings.  ui_test [folder-for-screenshots]
+#include "clip.h"
 #include "canvas/pageview.h"
 #include "core/library.h"
 #include "sync/syncserver.h"
@@ -477,7 +478,7 @@ int main(int argc, char **argv) {
     check(doc().value("paper").toObject().value("a4").toBool(), "paper setting saved");
     check(tool("Type"), "back to Type");
     view->copyPageLink();
-    check(QApplication::clipboard()->text() == "nlink:" + page, "page link copied");
+    check(copied()->text() == "nlink:" + page, "page link copied");
     view->pasteLink();
     check(count("blocks") == 2, "link pin pasted");
     {

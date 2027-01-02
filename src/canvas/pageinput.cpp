@@ -1,5 +1,7 @@
 // Pen, mouse, touch and keys on the page: drawing, erasing, lasso, shapes, the ruler and the tool wheel.
 #include "pageview.h"
+#include "clip.h"
+#include "smallwindow.h"
 #include "tables.h"
 #include "ui/theme.h"
 #include <QAbstractTextDocumentLayout>
@@ -13,12 +15,14 @@
 #include <QJsonDocument>
 #include <QMenu>
 #include <QMimeData>
+#include <QRegularExpression>
 #include <QScrollBar>
 #include <QTabletEvent>
 #include <QTextDocumentFragment>
 #include <QTextLayout>
 #include <QTextBlock>
 #include <QTextList>
+#include <QToolButton>
 #include <QTouchEvent>
 #include <QUrl>
 #include <cmath>
@@ -144,6 +148,7 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
         const QPointF s = toScene(e->position());
         Qt::CursorShape shape = m_tools->tool == Tool::Type && !m_readOnly ? Qt::IBeamCursor : Qt::CrossCursor;
         if (m_readOnly) shape = Qt::OpenHandCursor;
+        if (m_tools->tool == Tool::Type && pdfWordsAt(s) >= 0) shape = Qt::IBeamCursor;
         QRectF hover;
         if (m_tools->tool == Tool::Type && !m_readOnly && m_act == Act::None) {
             for (const QJsonObject &o : std::as_const(m_data.images))
@@ -161,6 +166,10 @@ void PageView::mouseMoveEvent(QMouseEvent *e) {
                 if (QTextTable *tb = nullptr; r.contains(s) && tbl::edgeAt(t->document(), t->mapFromScene(s), 4 / zoom(), &tb) > 0) {
                     shape = Qt::SplitHCursor;
                     continue;
+                }
+                if (TextBox *in = nullptr; true) {
+                    QTextBlock line;
+                    if (codeAt(s, &in, &line) != code::Part::None) { shape = Qt::PointingHandCursor; continue; }
                 }
                 if (s.x() > r.right() - 2 / zoom()) shape = Qt::SizeHorCursor;
                 else if (r.contains(s) && t->hasFocus()) shape = Qt::IBeamCursor;
@@ -226,6 +235,23 @@ QString PageView::linkUnder(TextBox *t, QPointF local, QString *block) const {
 }
 
 void PageView::mouseDoubleClickEvent(QMouseEvent *e) {
+    if (m_tools->tool == Tool::Type && e->button() == Qt::LeftButton) { // a word of a PDF
+        const QPointF s = toScene(e->position());
+        const bool covered = std::any_of(m_boxes.cbegin(), m_boxes.cend(), [&](const TextBox *t) { return t->sceneBoundingRect().contains(s); });
+        if (const int page = covered ? -1 : pdfWordsAt(s); page >= 0) {
+            const PdfRect &r = m_pdfRects[page];
+            if (const auto word = PdfStore::get().wordAt(r.file, r.index, onPdf(page, s)); !word.text.isEmpty()) {
+                m_caret.reset();
+                m_scene.clearFocus();
+                clearSelection();
+                m_pdfPicked = {pdfPick(page, word)};
+                m_act = Act::None;
+                updateBars();
+                viewport()->update();
+                return;
+            }
+        }
+    }
     if (m_tools->tool == Tool::Type && !m_readOnly && e->button() == Qt::LeftButton) {
         for (TextBox *t : std::as_const(m_boxes))
             if (pictureAt(t, toScene(e->position()))) { press(e->position(), 0.5, Src::Mouse, e->button(), e->modifiers()); return; }
@@ -270,7 +296,12 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
         return;
     }
     if (src == Src::Pen && button == Qt::RightButton) { openWheel(vp); m_act = Act::Wheel; return; }
-    if (m_readOnly) { m_act = Act::Pan; return; }
+    if (m_readOnly) {
+        if (codeClick(s)) return;
+        clearSelection();
+        m_act = src == Src::Mouse && pdfWordsAt(s) >= 0 ? Act::PdfText : Act::Pan; // the words of a PDF can be copied here too
+        return;
+    }
     if (src == Src::Finger && !m_tools->fingerDraws) { m_act = Act::Pan; return; }
 
     // the ruler sits on top of everything
@@ -299,6 +330,7 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
     if (src == Src::Finger && tool == Tool::Type) { m_act = Act::Pan; return; }
 
     if (tool == Tool::Type) {
+        if (codeClick(s)) return;
         const double h = 16 / z;
         // picture handles first
         const int sel = imageIndex(m_selImage);
@@ -421,6 +453,7 @@ void PageView::press(QPointF vp, double pressure, Src src, Qt::MouseButton butto
         if (selectionRect().contains(s)) { m_act = Act::MoveSel; pushUndo(); updateBars(); return; }
         m_scene.clearFocus();
         clearSelection();
+        if (src == Src::Mouse && pdfWordsAt(s) >= 0) { m_act = Act::PdfText; return; }
         m_act = Act::Marquee;
         m_marquee = QRectF(s, s);
         return;
@@ -532,6 +565,7 @@ void PageView::move(QPointF vp, double pressure) {
             for (int i = std::max(0, m_live.count() - 4); i < m_live.count(); ++i) include(m_live.pt(i));
         }
         repaintScene(changed);
+        if (m_small) m_small->liveInk();
         break;
     }
     case Act::Erase: {
@@ -549,6 +583,9 @@ void PageView::move(QPointF vp, double pressure) {
     case Act::Lasso:
         m_path << s;
         viewport()->update();
+        break;
+    case Act::PdfText:
+        if (QLineF(m_startVp, vp).length() >= 4 || !m_pdfPicked.isEmpty()) pickPdfWords(m_start, s);
         break;
     case Act::Marquee:
         m_marquee = QRectF(m_start, s).normalized();
@@ -678,6 +715,15 @@ void PageView::move(QPointF vp, double pressure) {
     m_lastVp = vp;
 }
 
+/// A plain click on empty paper puts the caret there; the box comes with the first letter.
+void PageView::clickPaper(QPointF s) {
+    const rich::Style st = textStyle();
+    double y = s.y() - st.lineHeight / 2;
+    if (ruleKind(m_paper.value("rule").toString()) == "lines") y = std::round(y / st.lineHeight) * st.lineHeight;
+    if (!m_pdfPage || std::any_of(m_pdfRects.begin(), m_pdfRects.end(), [&](const PdfRect &r) { return r.rect.contains(s); }))
+        m_caret = QPointF(std::max(0.0, s.x() - 2), std::max(0.0, y));
+}
+
 void PageView::release(QPointF vp) {
     m_holdTimer.stop();
     const QPointF s = toScene(vp);
@@ -737,16 +783,14 @@ void PageView::release(QPointF vp) {
         break;
     case Act::Marquee:
         if (m_marquee.width() < 4 / zoom() && m_marquee.height() < 4 / zoom()) {
-            // a plain click on empty paper puts the caret there; the box comes with the first letter
-            const rich::Style st = textStyle();
-            double y = s.y() - st.lineHeight / 2;
-            if (ruleKind(m_paper.value("rule").toString()) == "lines") y = std::round(y / st.lineHeight) * st.lineHeight;
-            if (!m_pdfPage || std::any_of(m_pdfRects.begin(), m_pdfRects.end(), [&](const PdfRect &r) { return r.rect.contains(s); }))
-                m_caret = QPointF(std::max(0.0, s.x() - 2), std::max(0.0, y));
+            clickPaper(s);
         } else {
             selectInside(QPolygonF(m_marquee), true);
         }
         m_marquee = {};
+        break;
+    case Act::PdfText:
+        if (m_pdfPicked.isEmpty() && !m_readOnly) clickPaper(s); // a plain click: writing on the PDF starts there
         break;
     case Act::MoveSel: {
         const QPointF off = std::exchange(m_selOffset, {});
@@ -918,6 +962,7 @@ void PageView::selectInside(const QPolygonF &poly, bool rect) {
 }
 
 void PageView::clearSelection() {
+    m_pdfPicked.clear();
     const bool ink = !m_selStrokes.isEmpty();
     m_selStrokes.clear();
     m_selBlocks.clear();
@@ -941,7 +986,7 @@ QRectF PageView::selectionRect() const {
     return r;
 }
 
-void PageView::copySelection() {
+QJsonObject PageView::selected() {
     commitTexts();
     QJsonArray strokes, blocks, images;
     QSet<QString> taken; // with the pictures in their words
@@ -953,19 +998,169 @@ void PageView::copySelection() {
         }
     for (const QJsonObject &o : std::as_const(m_data.images))
         if (m_selImages.contains(o.value("id").toString()) || m_selImage == o.value("id").toString() || taken.contains(o.value("in").toString())) images << o;
-    if (strokes.isEmpty() && blocks.isEmpty() && images.isEmpty()) return;
-    auto *m = new QMimeData;
-    m->setData("application/x-shadownote",
-               QJsonDocument(QJsonObject{{"strokes", strokes}, {"blocks", blocks}, {"images", images}}).toJson(QJsonDocument::Compact));
-    QApplication::clipboard()->setMimeData(m);
+    if (strokes.isEmpty() && blocks.isEmpty() && images.isEmpty()) return {};
+    return {{"strokes", strokes}, {"blocks", blocks}, {"images", images}};
 }
 
-void PageView::duplicateSelection() {
-    const QMimeData *old = QApplication::clipboard()->mimeData();
-    const QString text = old ? old->text() : QString();
+void PageView::copySelection() {
+    if (pickedPicture()) { copyText(false); return; }
+    const QJsonObject o = selected();
+    if (o.isEmpty()) {
+        if (const QString words = pdfSelection(); !words.isEmpty()) {
+            toClipboard(words);
+            emit toast("Copied");
+        }
+        return;
+    }
+    const QByteArray own = QJsonDocument(o).toJson(QJsonDocument::Compact);
+    // for other programs: a picture as a picture, boxes as their words
+    const QJsonArray images = o.value("images").toArray();
+    QImage img;
+    if (images.size() == 1 && o.value("blocks").toArray().isEmpty() && o.value("strokes").toArray().isEmpty())
+        img = QImage::fromData(dataUrlBytes(images.first().toObject().value("src").toString()));
+    QStringList words;
+    for (const QJsonValue &b : o.value("blocks").toArray())
+        if (const TextBox *t = m_boxes.value(b.toObject().value("id").toString())) {
+            QTextCursor all(t->document());
+            all.select(QTextCursor::Document);
+            words << rich::selectedText(all);
+        }
+    toClipboard([=] {
+        auto *m = new QMimeData;
+        m->setData("application/x-shadownote", own);
+        if (!img.isNull()) m->setImageData(img);
+        if (!words.isEmpty()) m->setText(words.join("\n\n"));
+        return m;
+    });
+}
+
+void PageView::cutSelection() {
+    if (pickedPicture()) { copyText(true); updateBars(); return; }
+    if (const int i = imageIndex(m_selImage); i >= 0 && m_data.images[i].value("lock").toInt()) {
+        emit toast("This picture is locked: unlock it first");
+        return;
+    }
     copySelection();
-    paste();
-    if (!text.isEmpty()) QApplication::clipboard()->setText(text);
+    deleteSelection(true);
+}
+
+/// What is on the clipboard stays there.
+void PageView::duplicateSelection() { placeCopies(selected(), {}, true); }
+
+// ---------------------------------------------------------------- the words of a PDF
+
+QPointF PageView::onPdf(int page, QPointF s) const {
+    const PdfRect &r = m_pdfRects[page];
+    return (s - r.rect.topLeft()) * (r.points.width() / std::max(1.0, r.rect.width()));
+}
+
+int PageView::pdfWordsAt(QPointF s) const {
+    for (int i = 0; i < m_pdfRects.size(); ++i) {
+        const PdfRect &r = m_pdfRects[i];
+        if (!r.rect.contains(s)) continue;
+        const QPointF p = onPdf(i, s);
+        for (const QRectF &l : PdfStore::get().words(r.file, r.index).lines)
+            if (l.adjusted(-12, -3, 12, 3).contains(p)) return i; // also from a little beside the line
+        return -1;
+    }
+    return -1;
+}
+
+PageView::PdfPick PageView::pdfPick(int page, const PdfStore::Words &w) const {
+    const PdfRect &r = m_pdfRects[page];
+    const double k = r.rect.width() / std::max(1.0, r.points.width());
+    PdfPick p{page, {}, w.text};
+    for (const QRectF &l : w.lines) {
+        const double room = l.height() * 0.12;
+        p.lines << QRectF(r.rect.topLeft() + QPointF(l.left(), l.top() - room) * k, QSizeF(l.width(), l.height() + 2 * room) * k);
+    }
+    return p;
+}
+
+void PageView::pickPdfWords(QPointF from, QPointF to) {
+    auto nearest = [this](QPointF s) {
+        int best = -1;
+        double least = 1e18;
+        for (int i = 0; i < m_pdfRects.size(); ++i) {
+            const QRectF &r = m_pdfRects[i].rect;
+            const QPointF q(std::clamp(s.x(), r.left(), r.right()), std::clamp(s.y(), r.top(), r.bottom()));
+            if (const double d = QLineF(s, q).length(); d < least) { least = d; best = i; }
+        }
+        return best;
+    };
+    int a = nearest(from), z = nearest(to);
+    if (a < 0 || z < 0) return;
+    if (a > z) { std::swap(a, z); std::swap(from, to); }
+    m_pdfPicked.clear();
+    using Reach = PdfStore::Reach;
+    for (int i = a; i <= z; ++i) {
+        const Reach reach = a == z ? Reach::Between : i == a ? Reach::ToEnd : i == z ? Reach::FromStart : Reach::All;
+        const auto w = PdfStore::get().wordsBetween(m_pdfRects[i].file, m_pdfRects[i].index, onPdf(i, from), onPdf(i, to), reach);
+        if (!w.text.isEmpty()) m_pdfPicked << pdfPick(i, w);
+    }
+    viewport()->update();
+}
+
+QString PageView::pdfSelection() const {
+    QStringList pages;
+    for (const PdfPick &p : m_pdfPicked) {
+        QString t = p.text;
+        t.replace("\r\n", "\n").replace('\r', '\n');
+        // a word parted at the end of a line is one word
+        static const QRegularExpression parted("[\\x{2}\\x{FFFE}]\\n?");
+        t.remove(parted).remove(QChar(0));
+        QString out; // Arabic letters as they are typed, not in the shapes they are drawn with
+        for (const QChar c : std::as_const(t))
+            out += (c.unicode() >= 0xFB50 && c.unicode() <= 0xFDFF) || (c.unicode() >= 0xFE70 && c.unicode() <= 0xFEFC) ? QString(c).normalized(QString::NormalizationForm_KC) : QString(c);
+        pages << out.trimmed();
+    }
+    return pages.join('\n');
+}
+
+// ---------------------------------------------------------------- code
+
+code::Part PageView::codeAt(QPointF s, TextBox **box, QTextBlock *block) const {
+    for (TextBox *t : std::as_const(m_boxes)) {
+        if (!t->sceneBoundingRect().contains(s)) continue;
+        *box = t;
+        return code::partAt(t->document(), t->mapFromScene(s), block);
+    }
+    return code::Part::None;
+}
+
+bool PageView::codeClick(QPointF s) {
+    TextBox *t = nullptr;
+    QTextBlock line;
+    const code::Part part = codeAt(s, &t, &line);
+    if (part == code::Part::Copy) {
+        toClipboard(code::textOf(line));
+        code::setCopied(t->document(), line);
+        t->update();
+        QTimer::singleShot(1500, t, [t] { code::setCopied(t->document(), {}); t->update(); });
+        return true;
+    }
+    if (part != code::Part::Language || m_readOnly) return false;
+    // once the click is over
+    QTimer::singleShot(0, t, [this, at = QPointer<TextBox>(t), c = QTextCursor(line)] {
+        if (!at || !at->view || c.isNull()) return;
+        QMenu m(this);
+        const QString now = c.blockFormat().stringProperty(rich::LangProp);
+        auto item = [&](const QString &text, const QString &id) {
+            QAction *a = m.addAction(text, this, [this, at, c, id] {
+                if (!at) return;
+                at->setFocus();
+                at->setTextCursor(c);
+                formatText("language", id);
+            });
+            a->setCheckable(true);
+            a->setChecked(now == id);
+        };
+        item("Recognise by itself", {});
+        m.addSeparator();
+        for (const QString &id : code::languages()) item(code::label(id), id);
+        m.exec(QCursor::pos());
+    });
+    return true;
 }
 
 void PageView::nudge(QPointF by) {
@@ -1000,7 +1195,7 @@ void PageView::nudge(QPointF by) {
     viewport()->update();
 }
 
-void PageView::deleteSelection() {
+void PageView::deleteSelection(bool quiet) {
     if (m_readOnly) return;
     QSet<QString> blocks = m_selBlocks, images = m_selImages;
     if (!m_selBlock.isEmpty()) blocks.insert(m_selBlock);
@@ -1016,7 +1211,7 @@ void PageView::deleteSelection() {
     m_selStrokes.clear();
     markDirty();
     rebuild();
-    emit toast("Deleted — Undo brings it back");
+    if (!quiet) emit toast("Deleted — Undo brings it back");
 }
 
 // The selection (or the whole page's ink) kept as one of the owner's templates, in the "tpl-lib" page.
@@ -1165,6 +1360,7 @@ void PageView::keyPressEvent(QKeyEvent *e) {
     if (shiftZ || e->matches(QKeySequence::Redo) || (e->key() == Qt::Key_Y && e->modifiers() == Qt::ControlModifier)) redo();
     else if (e->matches(QKeySequence::Undo)) undo();
     else if (e->matches(QKeySequence::Copy)) copySelection();
+    else if (e->matches(QKeySequence::Cut)) cutSelection();
     else if (e->key() == Qt::Key_V && e->modifiers() == (Qt::ControlModifier | Qt::ShiftModifier)) paste(true);
     else if (e->matches(QKeySequence::Paste)) paste();
     else if (e->key() == Qt::Key_D && e->modifiers() == Qt::ControlModifier) duplicateSelection();
@@ -1173,7 +1369,7 @@ void PageView::keyPressEvent(QKeyEvent *e) {
     else if (e->key() == Qt::Key_Escape) {
         if (m_wheelOpen) m_wheelOpen = false;
         else if (m_pages && m_pages->isVisible()) m_pages->hide();
-        else if (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty() || !m_selImage.isEmpty() || !m_selBlock.isEmpty())
+        else if (!m_selStrokes.isEmpty() || !m_selBlocks.isEmpty() || !m_selImages.isEmpty() || !m_selImage.isEmpty() || !m_selBlock.isEmpty() || !m_pdfPicked.isEmpty())
             clearSelection();
         else { m_tools->tool = Tool::Type; emit toolPicked(); }
         viewport()->update();
@@ -1192,16 +1388,51 @@ void PageView::keyReleaseEvent(QKeyEvent *e) {
 
 void PageView::contextMenuEvent(QContextMenuEvent *e) {
     if (m_id.isEmpty() || m_readOnly || m_tools->tool != Tool::Type) { e->accept(); return; }
-    for (TextBox *t : std::as_const(m_boxes))
-        if (const InText p = pictureAt(t, toScene(e->pos()))) { clearSelection(); pickPicture(p); updateBars(); break; }
-    QMenu m(this);
-    const bool inText = m_scene.focusItem() && m_lastBox;
-    if (inText) {
-        m.addAction("Cut", this, [this] { copyText(true); });
-        m.addAction("Copy", this, [this] { copyText(false); });
+    const QPointF at = toScene(e->pos());
+    TextBox *under = nullptr;
+    for (TextBox *t : std::as_const(m_boxes)) if (t->sceneBoundingRect().contains(at)) under = t;
+    if (const InText p = under ? pictureAt(under, at) : InText()) {
+        clearSelection();
+        pickPicture(p);
+        updateBars();
+    } else if (under && !under->hasFocus() && !m_selBlocks.contains(under->id())) { // the menu is about the box it was opened in
+        clearSelection();
+        under->setFocus();
+        const int pos = under->document()->documentLayout()->hitTest(under->mapFromScene(at), Qt::FuzzyHit);
+        QTextCursor c = under->textCursor();
+        if (pos >= 0) { c.setPosition(pos); under->setTextCursor(c); }
+    } else if (!under && !(m_title && m_title->sceneBoundingRect().contains(at))) {
+        m_scene.clearFocus();
+        if (!selectionRect().contains(at)) { // the picture under the pointer, locked or not
+            QString id;
+            for (const QJsonObject &o : std::as_const(m_data.images))
+                if (!standsInText(o) && imageRect(o).contains(at)) id = o.value("id").toString();
+            const auto words = m_pdfPicked;
+            if (id != m_selImage || id.isEmpty()) clearSelection();
+            if (id.isEmpty()) m_pdfPicked = words;
+            m_selImage = id;
+            updateBars();
+            viewport()->update();
+        }
     }
-    m.addAction("Paste", this, [this] { paste(); });
-    m.addAction("Paste text only", this, [this] { paste(true); });
+    QMenu m(this);
+    const bool inText = m_scene.focusItem() && m_lastBox && m_lastBox->hasFocus();
+    const int picture = imageIndex(m_selImage);
+    if (inText) {
+        m.addAction("Cut", this, [this] { copyText(true); updateBars(); });
+        m.addAction("Copy", this, [this] { copyText(false); });
+    } else if (!m_pdfPicked.isEmpty()) {
+        m.addAction("Copy", this, [this] { copySelection(); });
+    } else if (picture >= 0 || !selectionRect().isNull()) {
+        if (picture < 0 || !m_data.images[picture].value("lock").toInt()) m.addAction("Cut", this, [this] { cutSelection(); });
+        m.addAction("Copy", this, [this] { copySelection(); });
+        m.addAction("Duplicate", this, [this] { duplicateSelection(); });
+        if (picture < 0 || !m_data.images[picture].value("lock").toInt()) m.addAction("Delete", this, [this] { deleteSelection(); });
+        else m.addAction("Unlock", this, [this] { m_lockBtn->click(); });
+        m.addSeparator();
+    }
+    m.addAction("Paste", this, [this, at, inText] { if (!inText) m_pasteAt = at; paste(); });
+    m.addAction("Paste text only", this, [this, at, inText] { if (!inText) m_pasteAt = at; paste(true); });
     if (pickedPicture()) m.addAction("Out of the text", this, [this] { pictureOutOfText(); });
     m.addSeparator();
     if (inText) {
@@ -1315,6 +1546,21 @@ void PageView::drawForeground(QPainter *g, const QRectF &) {
         p.setCosmetic(true);
         g->setPen(p);
         g->drawRoundedRect(m_hover.adjusted(-5, -4, 5, 4), 5, 5);
+    }
+    if (!m_pdfPicked.isEmpty()) {
+        QColor f = acc;
+        f.setAlpha(85);
+        g->setPen(Qt::NoPen);
+        g->setBrush(f);
+        for (const PdfPick &p : std::as_const(m_pdfPicked)) for (const QRectF &l : p.lines) g->drawRect(l);
+        g->setBrush(Qt::NoBrush);
+    }
+    if (m_small) { // the part of the page the small window shows
+        QPen p(acc, 2);
+        p.setCosmetic(true);
+        p.setDashPattern({3.5, 2.5}); // in widths of the line: 7 and 5
+        g->setPen(p);
+        g->drawRoundedRect(m_small->area(), 6 / z, 6 / z);
     }
     // text boxes: the grip above and the width handle
     for (auto it = m_boxes.constBegin(); it != m_boxes.constEnd(); ++it) {

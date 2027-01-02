@@ -69,6 +69,14 @@ public:
     /// Rendered at once (export and print).
     QImage renderNow(const QString &file, int index, const QSize &size);
     QList<QSizeF> pageSizes(const QString &path);
+    /// The words a page has in it (none in a scanned one) and where they stand, line by line, in points from the top left.
+    struct Words { QString text; QList<QRectF> lines; };
+    const Words &words(const QString &file, int index);
+    /// The part of them between two points. `all`: from the first point to the end of the page, or from its start to the second.
+    enum class Reach { Between, ToEnd, FromStart, All };
+    Words wordsBetween(const QString &file, int index, QPointF from, QPointF to, Reach reach = Reach::Between);
+    /// The word at a point.
+    Words wordAt(const QString &file, int index, QPointF at);
     void forget(const QString &file);
     void trim(); // let go of the drawn pages held in memory
 
@@ -89,6 +97,7 @@ private:
     QStringList m_docOrder;       // least recently used first
     QSet<QString> m_broken;       // files and "file/page" that can not be drawn: not tried again
     QHash<QString, QImage> m_cache; // "file/page"
+    QHash<QString, Words> m_words;
     QStringList m_order;
     QSet<QString> m_waiting;
     qsizetype m_bytes = 0;

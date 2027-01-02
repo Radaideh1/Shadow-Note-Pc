@@ -37,7 +37,8 @@ enum Prop {
     ShadeProp,   // the chosen shading (cell)
     PictureProp, // the id of a picture in the text
     PictureWidthProp,
-    PictureHeightProp
+    PictureHeightProp,
+    LangProp     // the language of a piece of code, when it is known (block)
 };
 
 constexpr int MathObject = QTextFormat::UserObject + 1;
@@ -98,11 +99,21 @@ void setLineFormat(QTextCursor line, QTextCharFormat format);
 
 /// Apply the look of a block tag (heading sizes, code, quote) to the lines the cursor covers.
 void setBlockTag(QTextCursor cursor, const QString &tag, const Style &style);
+/// The lines the cursor covers become one piece of code; or, when they are code, ordinary words again.
+/// Returns the cursor to go on with.
+QTextCursor toggleCode(QTextCursor cursor, const Style &style);
+/// The language of the code the cursor is in; empty: guessed from the code.
+void setLanguage(QTextCursor cursor, const QString &language);
+/// The id of a line as it is stored: that of code ends in its language, "ID-lg-python", which other versions keep.
+QString storedId(const QTextBlockFormat &format);
+QString bareId(const QString &stored, QString *language = nullptr);
 void setDirection(QTextCursor cursor, const QString &dir);
 void setAlign(QTextCursor cursor, const QString &align);
 void insertFormula(QTextCursor &cursor, const QString &tex, bool ownLine, const Style &style);
 /// Formulas alone on their line stand in the middle.
 void centreFormulas(QTextDocument *doc);
+/// Code at the very top or bottom of a box: room for its card there, which a line's own margins do not give.
+void roomForCode(QTextDocument *doc);
 /// Keep only what the format allows (for pasted HTML).
 QString cleanPaste(const QString &html, const QStringList &pictures = {}); // `pictures`: the ids of the <img> to keep
 /// Keep Arabic words joined where their format changes, by placing invisible joiners at the change.

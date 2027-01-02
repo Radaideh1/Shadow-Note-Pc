@@ -472,6 +472,13 @@ void MainWindow::buildRibbon() {
         return c;
     };
     auto format = [this](const QString &what, const QVariant &v = {}) { view()->formatText(what, v); };
+    // the small arrow beside a button opens its choices
+    auto options = [&](const QString &tip) {
+        auto *b = button({}, "down", {}, tip, [] {});
+        b->setObjectName("arrow");
+        b->setIconSize(QSize(12, 12));
+        return b;
+    };
     auto colorMenu = [this, format](const QString &what, const QList<pick::Choice> &colors, QToolButton *at) {
         const bool text = what == "color";
         QMenu m(this);
@@ -503,13 +510,14 @@ void MainWindow::buildRibbon() {
     button("italic", "italic", {}, "Italic (Ctrl+I)", [format] { format("italic"); }, true);
     button("underline", "underline", {}, "Underline (Ctrl+U)", [format] { format("underline"); }, true);
     button("strike", "strike", {}, "Strikethrough", [format] { format("strike"); }, true);
-    auto *fc = button("fcolor", "color", {}, "Font colour", [] {});
-    connect(fc, &QToolButton::clicked, this, [colorMenu, fc] {
+    // a press uses the colour chosen last; the arrow beside it has the others
+    auto *fc = button("fcolor", "color", {}, "Font colour", [format] { format("color", "last"); });
+    connect(options("Choose the font colour"), &QToolButton::clicked, this, [colorMenu, fc] {
         colorMenu("color", pick::named({"#e5534b|Red", "#f0883e|Orange", "#e3b341|Yellow", "#3fbf7f|Green", "#2fb5b5|Teal", "#4f8ff7|Blue",
                                         "#986ee2|Purple", "#ec6cb9|Pink", "#a0522d|Brown", "#8b949e|Grey", "#ffffff|White", "#1d1d1f|Black"}), fc);
     });
-    auto *hc = button("hcolor", "marker", {}, "Highlight", [] {});
-    connect(hc, &QToolButton::clicked, this, [colorMenu, hc] {
+    auto *hc = button("hcolor", "marker", {}, "Highlight (Ctrl+Shift+H) — press again to take it off", [format] { format("highlight", "last"); });
+    connect(options("Choose the highlight colour"), &QToolButton::clicked, this, [colorMenu, hc] {
         colorMenu("highlight", pick::named({"#fff3a3|Yellow", "#c6f6c9|Green", "#c4e3ff|Blue", "#ffd1e8|Pink", "#ffd8b0|Orange", "#e2d4ff|Purple"}), hc);
     });
     row->addWidget(separator());
@@ -522,6 +530,7 @@ void MainWindow::buildRibbon() {
                                                         {"Heading 3", "h3"}, {"Code", "pre"}, {"Quote", "blockquote"}})
         m_style->addItem(s.first, s.second);
     connect(m_style, &QComboBox::activated, this, [this, format] { format("style", m_style->currentData()); });
+    button("code", "code", {}, "Code (Ctrl+Shift+K)", [format] { format("code"); }, true);
     button({}, "todo", {}, "To-do", [format] { format("todo"); });
     auto *al = button("align", "aleft", {}, "Alignment (Ctrl+L, Ctrl+E, Ctrl+R)", [] {});
     connect(al, &QToolButton::clicked, this, [this, al, format] {
@@ -601,13 +610,6 @@ void MainWindow::buildRibbon() {
     button("lasso", "lasso", "Lasso", "Select by drawing around (press again to stop)", [this] {
         setTool(m_tools.tool == Tool::Lasso ? Tool::Type : Tool::Lasso);
     }, true);
-    // the small arrow beside a tool opens its choices
-    auto options = [&](const QString &tip) {
-        auto *b = button({}, "down", {}, tip, [] {});
-        b->setObjectName("arrow");
-        b->setIconSize(QSize(12, 12));
-        return b;
-    };
     auto *er = button("eraser", "eraser", "Eraser", "Eraser (press again to stop)", [this] {
         setTool(m_tools.tool == Tool::Eraser ? Tool::Type : Tool::Eraser);
     }, true);
@@ -676,6 +678,7 @@ void MainWindow::buildRibbon() {
         view()->viewport()->update();
         syncButtons();
     }, true);
+    button("small", "small", "Small window", "Keep another part of this page in sight (Ctrl+Shift+M)", [this] { toggleSmallWindow(); }, true);
 
     // ---- View
     page();
@@ -1032,6 +1035,7 @@ void MainWindow::syncButtons() {
     check("eraser", m_tools.tool == Tool::Eraser);
     check("shape", m_tools.tool == Tool::Shape);
     check("ruler", m_tools.ruler);
+    check("small", v->smallWindow());
     check("read", v->readOnly());
     check("a4", v->paper().value("a4").toBool());
     if (auto *o = m_buttons.value("orient")) o->setText(v->paper().value("orient").toString() == "l" ? "Landscape" : "Portrait");
@@ -1063,6 +1067,8 @@ void MainWindow::syncButtons() {
     check("rtl", dir == "rtl");
     check("ltr", dir == "ltr");
     check("painter", v->paintingStyle());
+    check("code", bf.stringProperty(rich::TagProp) == "pre");
+    colourBars();
     const QTextCharFormat f = c.isNull() ? QTextCharFormat() : c.charFormat();
     check("bold", !c.isNull() && f.fontWeight() >= QFont::Bold);
     check("italic", f.fontItalic());
@@ -1085,10 +1091,41 @@ void MainWindow::restyle() {
     if (const QString s = Theme::get().styleSheet(); s != qApp->styleSheet()) qApp->setStyleSheet(s);
     dress();
     for (const auto &p : std::as_const(m_icons)) p.first->setIcon(Theme::get().icon(p.second, Theme::get().barInk()));
+    colourBars();
     for (PageView *p : {m_main, m_side})
         if (p) p->restyle();
     syncButtons();
     updateCloud();
+}
+
+/// Under the marker and the letter: the colour a press gives.
+void MainWindow::colourBars() {
+    for (const auto &[key, icon, pref, first] : {std::tuple{"hcolor", "marker", "text/highlight", "#fff3a3"}, {"fcolor", "color", "text/colour", "#e5534b"}}) {
+        QToolButton *b = m_buttons.value(key);
+        if (!b) continue;
+        const QString name = Theme::get().prefs().value(pref, first).toString(), now = name + Theme::get().barInk().name();
+        if (b->property("bar") == now) continue;
+        b->setProperty("bar", now);
+        QPixmap px = Theme::get().icon(icon, Theme::get().barInk()).pixmap(QSize(48, 48), 1.0);
+        QPixmap out(48, 48);
+        out.fill(Qt::transparent);
+        QPainter g(&out);
+        g.setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        g.drawPixmap(QRect(5, 0, 38, 38), px);
+        g.setPen(Qt::NoPen);
+        g.setBrush(QColor(name));
+        g.drawRoundedRect(QRectF(4, 39, 40, 9), 3, 3);
+        g.end();
+        b->setIcon(QIcon(out));
+    }
+}
+
+/// One small window, on the side that is in use.
+void MainWindow::toggleSmallWindow() {
+    const bool on = !view()->smallWindow();
+    for (PageView *p : {m_main, m_side}) if (p && p != view()) p->setSmallWindow(false);
+    view()->setSmallWindow(on);
+    syncButtons();
 }
 
 void MainWindow::dress() {
@@ -1140,6 +1177,7 @@ void MainWindow::buildShortcuts() {
     key(QKeySequence("Ctrl+-"), [this] { view()->setZoom(view()->zoom() / 1.25); });
     key(QKeySequence("Ctrl+0"), [this] { view()->fitWidth(); });
     key(QKeySequence("F11"), [this] { toggleFullScreen(); });
+    key(QKeySequence("Ctrl+Shift+M"), [this] { toggleSmallWindow(); });
     // undo and redo also work right after clicking in the columns
     auto inPanes = [this](const QKeySequence &k, std::function<void()> fn) {
         auto *s = new QShortcut(k, m_panes);

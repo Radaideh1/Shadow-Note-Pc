@@ -1,6 +1,7 @@
 // Reads OneNote files: damaged ones must be refused quietly, and a real one can be looked at.
 //   onenote_test                      the checks
 //   onenote_test <file.one> [out.png page zoom x y] what is in it, and a picture of its first page
+#include "clip.h"
 #include "canvas/ink.h"
 #include "canvas/onenote.h"
 #include "canvas/paint.h"
@@ -484,7 +485,7 @@ int main(int argc, char **argv) {
             boxes().first()->setTextCursor(cursorOnPicture(boxes().first()));
             app.processEvents();
             v.copyText(false);
-            check(QApplication::clipboard()->mimeData()->html().contains("src=\"data:image/png"), "other programs get the picture");
+            check(copied()->mimeData()->html().contains("src=\"data:image/png"), "other programs get the picture");
             QTextCursor end(boxes().first()->document());
             end.movePosition(QTextCursor::End);
             boxes().first()->setTextCursor(end);

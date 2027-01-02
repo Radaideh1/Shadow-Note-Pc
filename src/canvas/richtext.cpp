@@ -1,4 +1,5 @@
 #include "richtext.h"
+#include "code.h"
 #include "core/library.h"
 #include "formulas.h"
 #include "tables.h"
@@ -237,9 +238,26 @@ static void styleBlock(QTextBlockFormat &bf, const QString &tag, const Style &st
     bf.setProperty(TagProp, tag);
     const double lh = tag == "h1" ? st.lineHeight * 2 : st.lineHeight;
     setLineHeight(bf, lh);
-    bf.setLeftMargin(tag == "blockquote" || tag == "pre" ? 14 : 0);
-    if (tag == "pre") bf.setBackground(QColor(128, 128, 128, 36));
-    else bf.clearBackground();
+    const bool code = tag == "pre"; // it stands on a card, which is drawn by code.cpp
+    bf.setLeftMargin(tag == "blockquote" || code ? 14 : 0);
+    bf.setRightMargin(code ? 14 : 0);
+    bf.setTopMargin(code ? code::kAbove : 0);
+    bf.setBottomMargin(code ? code::kBelow : 0);
+    bf.clearBackground();
+    if (!code) bf.clearProperty(LangProp);
+}
+
+QString bareId(const QString &stored, QString *language) {
+    static const QRegularExpression re("^(.*)-lg-([a-z]+)$");
+    const auto m = re.match(stored);
+    if (!m.hasMatch()) return stored;
+    if (language) *language = code::known(m.captured(2));
+    return m.captured(1);
+}
+
+QString storedId(const QTextBlockFormat &bf) {
+    const QString id = bf.stringProperty(IdProp), language = bf.stringProperty(LangProp);
+    return id.isEmpty() || language.isEmpty() ? id : id + "-lg-" + language;
 }
 
 static void styleForTag(QTextCharFormat &cf, const QString &tag, const Style &st) {
@@ -292,6 +310,28 @@ struct Builder {
     bool split = false; // what comes next starts a line of its own (after a formula that has one)
     QString lastDir = "auto";
     QTextList *wordList = nullptr; // the list made of Word's numbered paragraphs
+    bool oneLine = false; // the last block was a line of code
+
+    static const Node *findClass(const Node &n, const char *cls) {
+        if (has(n, cls)) return &n;
+        for (const auto &k : n.kids) if (const Node *f = findClass(*k, cls)) return f;
+        return nullptr;
+    }
+    /// From "language-python" on the code, or the name written in the bar above it.
+    static QString languageIn(const Node &pre, const Node *code) {
+        static const QRegularExpression cls("\\b(?:language|lang|highlight-source|brush:)-?\\s*([\\w+#-]+)");
+        for (const Node *n : {code, &pre}) {
+            if (!n) continue;
+            if (const QString l = code::known(cls.match(n->attr.value("class")).captured(1)); !l.isEmpty()) return l;
+        }
+        if (code)
+            for (const auto &k : pre.kids) {
+                if (k.get() == code) break;
+                static const QRegularExpression buttons("\\s*(Copy code|Copy|Edit|Run).*$", QRegularExpression::DotMatchesEverythingOption);
+                if (const QString l = code::known(textOf(*k).trimmed().remove(buttons)); !l.isEmpty()) return l;
+            }
+        return {};
+    }
 
     void startBlock(const QString &tag, const Node *n, const QString &dir, QTextCharFormat cf) {
         QTextBlockFormat bf;
@@ -305,7 +345,12 @@ struct Builder {
             bf.setAlignment(alignmentOf(a));
         }
         bf.setLayoutDirection(d == "rtl" ? Qt::RightToLeft : d == "ltr" ? Qt::LeftToRight : Qt::LayoutDirectionAuto);
-        if (n && n->attr.contains("data-id") && n->tag != "td" && n->tag != "th") bf.setProperty(IdProp, n->attr.value("data-id"));
+        if (n && n->attr.contains("data-id") && n->tag != "td" && n->tag != "th") {
+            QString language;
+            const QString id = tag == "pre" ? bareId(n->attr.value("data-id"), &language) : n->attr.value("data-id");
+            if (!id.isEmpty()) bf.setProperty(IdProp, id);
+            if (!language.isEmpty()) bf.setProperty(LangProp, language);
+        }
         styleForTag(cf, tag, st);
         if (fresh) {
             c.setBlockFormat(bf);
@@ -511,13 +556,30 @@ struct Builder {
         wordList = nullptr;
         if (pasting && t == "pre") { // only the code, without the bar above it
             const Node *code = findTag(n, "code");
+            if (!code) code = findClass(n, "cm-content");
             startBlock("pre", &n, "ltr", cf);
+            if (const QString language = languageIn(n, code); !language.isEmpty()) {
+                QTextBlockFormat bf = c.blockFormat();
+                bf.setProperty(LangProp, language);
+                c.setBlockFormat(bf);
+            }
             styleForTag(cf, "pre", st);
             QString text = textOf(code ? *code : n);
             while (text.endsWith('\n')) text.chop(1);
             insert(text.remove('\r').replace('\n', QChar::LineSeparator), cf);
             return;
         }
+        // code whose lines are each a <pre> of their own, as they were written here before, is one piece
+        if (t == "pre" && !fresh && oneLine && !textOf(n).contains('\n') && c.atBlockEnd() && !n.attr.value("data-id").contains("-lg-")
+            && c.blockFormat().stringProperty(TagProp) == "pre" && c.block().length() > 1 && !textOf(n).isEmpty()) {
+            c.insertText(QString(QChar::LineSeparator), c.charFormat());
+            styleForTag(cf, "pre", st);
+            fresh = true;
+            children(n, cf, dir, "pre", depth);
+            fresh = false;
+            return;
+        }
+        oneLine = t == "pre" && !textOf(n).contains('\n') && !n.attr.value("data-id").contains("-lg-");
         if (isBlockTag(t)) {
             QString bt = t == "h4" || t == "h5" || t == "h6" ? QStringLiteral("h3") : t;
             if (tag == "blockquote" && (t == "p" || t == "div")) bt = tag;
@@ -682,6 +744,7 @@ static void build(QTextDocument *doc, const QString &html, const Style &st, bool
     b.children(*root, cf, "auto", "div", 0);
     if (!pasting) freeSpaces(doc);
     centreFormulas(doc);
+    if (!pasting) roomForCode(doc);
     join(doc);
     doc->documentLayout()->registerHandler(MathObject, Formulas::get()); // last: with a layout there, every step above would lay the text out
     doc->documentLayout()->registerHandler(PictureObject, TextPictures::get());
@@ -692,6 +755,19 @@ static void build(QTextDocument *doc, const QString &html, const Style &st, bool
 void load(QTextDocument *doc, const QString &html, const Style &st) { build(doc, html, st, false); }
 
 static bool isFormula(const QTextCharFormat &cf) { return cf.objectType() == MathObject; }
+
+void roomForCode(QTextDocument *doc) {
+    const auto code = [](const QTextBlock &b) { return b.blockFormat().stringProperty(TagProp) == "pre" && !QTextCursor(b).currentTable(); };
+    QTextFrameFormat f = doc->rootFrame()->frameFormat();
+    const double edge = doc->documentMargin(), top = edge + (code(doc->begin()) ? code::kAbove : 0), bottom = edge + (code(doc->lastBlock()) ? code::kBelow : 0);
+    if (f.topMargin() == top && f.bottomMargin() == bottom) return;
+    f.setTopMargin(top);
+    f.setBottomMargin(bottom);
+    QTextCursor c(doc);
+    c.joinPreviousEditBlock(); // part of the change that brought it there
+    doc->rootFrame()->setFrameFormat(f);
+    c.endEditBlock();
+}
 
 void centreFormulas(QTextDocument *doc) {
     for (QTextBlock b = doc->begin(); b.isValid(); b = b.next()) {
@@ -900,6 +976,7 @@ static QString attrs(const QTextBlock &b, QSet<QString> &ids) {
     }
     ids.insert(id);
     const QString align = bf.stringProperty(AlignProp);
+    if (const QString language = bf.stringProperty(LangProp); !language.isEmpty()) id += "-lg-" + language;
     return QString(" dir=\"%1\" data-id=\"%2\"").arg(dir, esc(id)) + (align.isEmpty() ? QString() : " style=\"text-align:" + align + '"');
 }
 
@@ -1187,6 +1264,40 @@ void setBlockTag(QTextCursor c, const QString &tag, const Style &st) {
         setLineFormat(QTextCursor(b), cf);
     }
     c.endEditBlock();
+}
+
+QTextCursor toggleCode(QTextCursor c, const Style &st) {
+    const QList<QTextBlock> lines = blocks(c);
+    const bool code = std::all_of(lines.begin(), lines.end(), [](const QTextBlock &b) { return b.blockFormat().stringProperty(TagProp) == "pre"; });
+    if (code) { setBlockTag(c, "div", st); return c; }
+    // lines of one frame, without pictures or formulas: they can be put into one
+    QTextTable *in = QTextCursor(lines.first()).currentTable();
+    bool one = true;
+    QStringList words;
+    for (const QTextBlock &b : lines) {
+        const QTextCursor at(b);
+        one &= at.currentTable() == in && (!in || in->cellAt(at) == in->cellAt(QTextCursor(lines.first()))) && !b.text().contains(QChar::ObjectReplacementCharacter);
+        words << plain(b.text());
+    }
+    if (!one || lines.size() == 1) { setBlockTag(c, "pre", st); setDirection(c, "ltr"); return c; }
+    c.beginEditBlock();
+    QTextCursor all(lines.first());
+    all.setPosition(lines.last().position() + lines.last().length() - 1, QTextCursor::KeepAnchor);
+    if (QTextList *l = lines.first().textList()) l->remove(lines.first());
+    QTextCharFormat cf;
+    cf.setProperty(QTextFormat::FontPixelSize, st.size);
+    all.insertText(words.join(QChar::LineSeparator).replace(QChar::Nbsp, ' '), cf);
+    setBlockTag(all, "pre", st);
+    setDirection(all, "ltr");
+    c.endEditBlock();
+    return all;
+}
+
+void setLanguage(QTextCursor c, const QString &language) {
+    QTextBlockFormat bf = c.blockFormat();
+    if (language.isEmpty()) bf.clearProperty(LangProp);
+    else bf.setProperty(LangProp, language);
+    c.setBlockFormat(bf);
 }
 
 static void eachLine(QTextCursor c, const std::function<void(QTextBlockFormat &)> &change) {

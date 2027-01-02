@@ -1,4 +1,5 @@
 #include "markdown.h"
+#include "code.h"
 #include <QRegularExpression>
 #include <QStringList>
 #include <QUrl>
@@ -133,8 +134,12 @@ private:
             }
             text = done + text.mid(last);
         };
-        static const Re fence(R"RE((^|\n)([ \t]*)(```+|~~~+)[^\n]*\n(.*?)(?:\n[ \t]*\3[ \t]*(?=\n|$)|$))RE", Re::DotMatchesEverythingOption);
-        swap(fence, [&](const QRegularExpressionMatch &m) { return m.captured(1) + '\n' + keep("<pre dir=\"ltr\">" + esc(m.captured(4)) + "</pre>") + '\n'; });
+        static const Re fence(R"RE((^|\n)([ \t]*)(```+|~~~+)([^\n]*)\n(.*?)(?:\n[ \t]*\3[ \t]*(?=\n|$)|$))RE", Re::DotMatchesEverythingOption);
+        swap(fence, [&](const QRegularExpressionMatch &m) { 
+            static const Re first("[\\w+#-]+");
+            const QString language = code::known(first.match(m.captured(4)).captured());
+            return m.captured(1) + '\n' + keep("<pre dir=\"ltr\"" + (language.isEmpty() ? QString() : " data-id=\"-lg-" + language + '"') + '>' + esc(m.captured(5)) + "</pre>") + '\n';
+        });
         static const Re code("`([^`\\n]+)`");
         swap(code, [&](const QRegularExpressionMatch &m) { return keep("<code>" + esc(m.captured(1)) + "</code>"); });
         text = entities(text);
